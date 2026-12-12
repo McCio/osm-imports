@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import pytest
 from shapely import to_wkt
-from shapely.geometry import box, mapping
+from shapely.geometry import Polygon, box, mapping
 
 from dbsn import conflate
 from dbsn.conflate import (
@@ -307,6 +307,61 @@ def test_osm_geometry_edit_carries_a_tagged_node_with_its_tags():
     assert node_creates == []
     # an osmChange node modify replaces all tags: the tagged node must carry them or the upload strips them
     assert (2, 3, 12.00011, 45.0, {"entrance": "yes"}) in node_modifies
+
+
+def test_reshaping_deletes_a_leftover_node_that_only_its_own_way_used(tmp_path):
+    # the way's new shape is a triangle, so nodes 2-4 are left over. The ring closes on node 1, so the
+    # way lists it twice: still one way only, so it is left over too and must not stay on the map.
+    osm = tmp_path / "ring.osm"
+    osm.write_text(
+        '<osm version="0.6" generator="test">'
+        + "".join(f'<node id="{n}" lon="{lon}" lat="45.0" version="1" />' for n, lon in ((1, 12.0), (2, 12.0001), (3, 12.0002)))
+        + '<way id="1" version="1"><nd ref="1" /><nd ref="2" /><nd ref="3" /><nd ref="1" />'
+        '<tag k="building" v="yes" /></way></osm>',
+        encoding="utf-8",
+    )
+    _, node_way_count, tagged, way_nodes, _, node_coords, node_versions, _ = conflate._parse_osm(osm)
+    assert node_way_count == {1: 1, 2: 1, 3: 1}  # a closed ring lists its first node twice: one way uses it
+
+    _, _, node_deletes, _ = conflate._update_geometry_osc(
+        "w1", 1, Polygon([(11.9, 44.9), (11.9, 45.1), (12.1, 45.0)]), box(12.0, 45.0, 12.0001, 45.0001), {},
+        way_nodes=way_nodes, node_coords=node_coords, node_versions=node_versions, node_way_count=node_way_count,
+        tagged_nodes=tagged, node_to_ways={n: [1] for n in (1, 2, 3)}, way_tags={1: {"building": "yes"}},
+        next_node_id=[-1],
+    )
+
+    assert {ref for ref, _version in node_deletes} == {1, 2, 3}  # all three are left over by the triangle
+
+
+def test_two_ways_wanting_a_shared_node_at_different_corners_keep_it_in_the_first_and_get_a_new_one_in_the_rest():
+    # ways 1 and 2 share nodes 2 and 3. Way 1 is reshaped onto a shape that moves one of them, so the two ways
+    # want that node at different places.
+    shared: dict = {}
+    graph = _osm_way_graph(
+        way_nodes={1: [1, 2, 3, 4, 1], 2: [5, 6, 2, 3, 5]},
+        node_coords={1: (12.0, 45.0), 2: (12.0001, 45.0), 3: (12.0001, 45.0001), 4: (12.0, 45.0001),
+                     5: (12.0002, 45.0), 6: (12.0002, 45.0001)},
+        node_to_ways={1: [1], 2: [1, 2], 3: [1, 2], 4: [1], 5: [2], 6: [2]},
+        way_tags={1: {"building": "yes"}, 2: {"building": "yes"}},
+    )
+
+    def reshape(osm_id, current, shape):
+        return conflate._update_geometry_osc(osm_id, 3, shape, current, {}, **graph, node_place=shared)
+
+    west, east = box(12.0, 45.0, 12.0001, 45.0001), box(12.0001, 45.0, 12.0002, 45.0001)
+    # way 1's new shape moves node 2 (its south-west shared corner) south by ~1 m; way 2's shape stays as
+    # drawn, so the two ways now want node 2 at different places. Node 3 they still agree on.
+    stretched = Polygon([(12.0, 44.99999), (12.0001, 44.99999), (12.0001, 45.0001), (12.0, 45.0001)])
+    first_creates, first_modifies, first_deletes, _ = reshape("w1", west, stretched)
+    assert first_creates == [] and {n for n, *_ in first_modifies} == {1, 2, 3, 4}  # the first way keeps its nodes
+    assert first_deletes == []
+
+    # way 2 still wants node 2 at lat 45.0, where way 1 no longer has it: it gets a new node there instead
+    second_creates, second_modifies, second_deletes, (_, _, second_refs, _) = reshape("w2", east, east)
+    assert [(nid, lon, lat) for nid, lon, lat in second_creates] == [(-1, 12.0001, 45.0)]
+    assert {n for n, *_ in second_modifies} == {5, 6}  # nodes 2 and 3 are neither moved a second time...
+    assert 3 in second_refs  # ...nor replaced: both ways agree on where node 3 goes, so way 2 keeps it
+    assert second_deletes == []  # and it is not deleted: way 1 still uses it
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +689,107 @@ def test_osc_tag_only_way_modify_keeps_the_way_nodes(tmp_path):
 
     assert [nd.get("ref") for nd in way.findall("nd")] == ["10", "11", "12", "10"]
     assert {t.get("k"): t.get("v") for t in way.findall("tag")} == {"building": "yes", "name": "X"}
+
+
+def test_osc_touching_buildings_share_their_corner_node(tmp_path):
+    # DBSN stores each building as its own polygon: touching ones repeat the shared corner
+    osc = tmp_path / "x.osc"
+    conflate._osc_write(osc, [
+        ({"building": "yes"}, box(0, 0, 1, 1)),
+        ({"building": "yes"}, box(1, 0, 2, 1)),  # shares the corners (1, 0) and (1, 1)
+        ({"building": "yes"}, box(3, 3, 4, 4)),
+    ], [], [])
+
+    root = ET.parse(osc).getroot()
+    nodes = root.findall("create/node")
+    ways = [[nd.get("ref") for nd in w.findall("nd")[:-1]] for w in root.findall("create/way")]
+
+    assert len(nodes) == 10  # 4 + 4 + 4, less the 2 shared corners
+    assert len(set(ways[0]) & set(ways[1])) == 2
+    assert not set(ways[2]) & (set(ways[0]) | set(ways[1]))
+
+
+def test_osc_new_building_uses_the_moved_node_it_touches(tmp_path):
+    # a corner of the new building is where the changeset moves a node of an OSM building it touches
+    osc = tmp_path / "x.osc"
+    conflate._osc_write(
+        osc, [({"building": "yes"}, box(1, 0, 2, 1))], [], [],
+        node_modifies=[(5, 3, 1.0, 1.0, {})], node_at={(1.0, 1.0): 5},
+    )
+
+    root = ET.parse(osc).getroot()
+    way_refs = [nd.get("ref") for nd in root.find("create/way").findall("nd")]
+
+    assert "5" in way_refs  # the new way is joined to the OSM building, not duplicated next to it
+    assert len(root.findall("create/node")) == 3  # only the three corners that are not shared
+    assert len(root.findall("modify/node")) == 1
+
+
+def test_osc_new_building_keeps_its_own_node_where_a_moved_node_is_not_shareable(tmp_path):
+    # the node is moved but not offered for sharing (e.g. it also belongs to a road)
+    osc = tmp_path / "x.osc"
+    conflate._osc_write(
+        osc, [({"building": "yes"}, box(1, 0, 2, 1))], [], [],
+        node_modifies=[(5, 3, 1.0, 1.0, {})],
+    )
+
+    root = ET.parse(osc).getroot()
+
+    assert "5" not in [nd.get("ref") for nd in root.find("create/way").findall("nd")]
+    assert len(root.findall("create/node")) == 4
+
+
+def test_osc_new_building_uses_the_node_created_for_a_reshaped_way_at_its_corner(tmp_path):
+    # the run creates node -9 for a corner of a reshaped OSM building; a new building touches that corner
+    osc = tmp_path / "x.osc"
+    conflate._osc_write(
+        osc, [({"building": "yes"}, box(1, 0, 2, 1))], [], [],
+        node_creates=[(-9, 1.0, 1.0)], geom_way_modifies=[("w7", 3, [8, -9], {"building": "yes"})],
+        node_at={(1.0, 1.0): -9},
+    )
+
+    root = ET.parse(osc).getroot()
+
+    assert "-9" in [nd.get("ref") for nd in root.find("create/way").findall("nd")]
+    assert len(root.findall("create/node")) == 4  # node -9 and the three corners that are not shared
+    assert len({(n.get("lon"), n.get("lat")) for n in root.findall("create/node")}) == 4  # no two at one place
+
+
+def test_two_reshaped_ways_share_the_node_one_of_them_creates():
+    # ways 1 and 2 are adjacent squares. Both are reshaped onto shapes whose shared corner is
+    # (12.0001, 45.0): way 1 has a node there, way 2 does not, so way 2 needs one created.
+    node_at: dict = {}
+    graph = _osm_way_graph(
+        way_nodes={1: [1, 2, 3, 4, 1], 2: [5, 6, 2, 3, 5]},
+        node_coords={1: (12.0, 45.0), 2: (12.0001, 45.0), 3: (12.0001, 45.0001), 4: (12.0, 45.0001),
+                     5: (12.0002, 45.0), 6: (12.0002, 45.0001)},
+        node_to_ways={1: [1], 2: [1, 2], 3: [1, 2], 4: [1], 5: [2], 6: [2]},
+        way_tags={1: {"building": "yes"}, 2: {"building": "yes"}},
+    )
+
+    def created_nodes(osm_id, current, shape):
+        """The nodes the reshaping of `osm_id` from `current` onto `shape` creates: (id, lon, lat)."""
+        return conflate._update_geometry_osc(
+            osm_id, 3, shape, current, {}, **graph, new_node_at=node_at,
+        )[0]
+
+    west = box(12.0, 45.0, 12.0001, 45.0001)  # way 1 as drawn
+    east = box(12.0001, 45.0, 12.0002, 45.0001)  # way 2 as drawn: they share the x = 12.0001 corners
+    assert created_nodes("w1", west, west) == []  # its own nodes are reused: nothing created
+    assert created_nodes("w2", east, east) == []  # nodes 2 and 3 are shared with way 1, still at the same place
+
+    # their shared edge (x = 12.0001) moves to x = 12.00015 in both: no existing node is there, so the
+    # first way reshaped needs a node created at each end of it
+    edge = {(12.00015, 45.0), (12.00015, 45.0001)}
+    first = created_nodes("w1", west, box(12.0, 45.0, 12.00015, 45.0001))
+    assert {(lon, lat) for _nid, lon, lat in first} == edge
+
+    # the second way needs a node at the same two places and must use the same ones, not add its own
+    before = dict(node_at)
+    assert created_nodes("w2", east, box(12.00015, 45.0, 12.0002, 45.0001)) == []
+    assert node_at == before  # one node per place: the two ways stay joined at both ends of the edge
+    assert set(node_at) == edge
+
 
 
 def test_osc_source_kept_when_osm_geometry_kept_and_dropped_when_geometry_applied(tmp_path):

@@ -43,7 +43,7 @@ from dbsn.common import (
 from dbsn.convert import ConvertTask
 from dbsn.download_pbf import DownloadPbfTask, _osmium_extract, find_pbf
 from dbsn.download_pbf import _normalize as _pbf_normalize
-from dbsn.edits import absorb_edits, drop_edited_copies, edited_sibling, pending_edits, unedited_copies
+from dbsn.edits import absorb_edits, drop_edited_copies, edited_sibling, pending_edits, unedited_copies, unsaved_copies
 from dbsn.layers import area_key, get_layers, layer_slug, resolve_layer_names
 from dbsn.legacy_imports import (
     compile_patterns,
@@ -298,7 +298,7 @@ class _AreaHandler(osmium.SimpleHandler):
                 self.node_coords[nd.ref] = (nd.location.lon, nd.location.lat)
         self.way_nodes[w.id] = refs
         self.way_tags[w.id] = dict(w.tags)
-        for ref in refs:
+        for ref in set(refs):  # a closed ring lists its first node twice
             self.node_way_count[ref] = self.node_way_count.get(ref, 0) + 1
 
     def area(self, a):
@@ -493,6 +493,8 @@ def _update_geometry_osc(
     way_tags: dict[int, dict],
     next_node_id: list[int],  # mutable shared counter; decrements with each new node
     decisions: dict[int, NodeDecision] | None = None,
+    new_node_at: dict[tuple[float, float], int] | None = None,  # (lon, lat) → new node there, shared by all ways
+    node_place: dict[int, tuple[float, float]] | None = None,  # existing node → where this changeset puts it
 ) -> tuple[
     list[tuple[int, float, float]],         # node creates: (id, lon, lat)
     list[tuple[int, int, float, float, dict]],  # node modifies: (node_id, version, lon, lat, tags)
@@ -544,12 +546,16 @@ def _update_geometry_osc(
     matched_dbsn: set[int] = set()
     matched_osm: set[int] = set()
     nd_refs: dict[int, int] = {}  # di → node_id
+    new_node_at = {} if new_node_at is None else new_node_at
+    node_place = {} if node_place is None else node_place
 
     def alloc(lon, lat) -> int:
-        nid = next_node_id[0]
-        next_node_id[0] -= 1
-        node_creates.append((nid, lon, lat))
-        return nid
+        place = (round(lon, 7), round(lat, 7))
+        if place not in new_node_at:
+            new_node_at[place] = next_node_id[0]
+            next_node_id[0] -= 1
+            node_creates.append((new_node_at[place], lon, lat))
+        return new_node_at[place]
 
     for di, ni in zip(row_ind, col_ind, strict=False):
         if di >= M or ni >= N or cost[di, ni] > threshold_m:
@@ -569,7 +575,12 @@ def _update_geometry_osc(
                 nd_refs[di] = ref  # not moved by the edit: the node keeps its tags and its other ways
             else:
                 nd_refs[di] = alloc(dlon, dlat)
+        elif ref in node_place:
+            # the first way that moved this shared node decided where it goes: it has one position, so this
+            # way uses it there, or gets a new node when it wants the node at another place
+            nd_refs[di] = ref if _same_place(node_place[ref], (dlon, dlat)) else alloc(dlon, dlat)
         else:
+            node_place[ref] = (dlon, dlat)
             node_modifies.append((ref, node_versions.get(ref, 1), dlon, dlat, {}))
             nd_refs[di] = ref
 
@@ -581,6 +592,8 @@ def _update_geometry_osc(
     for ni in range(N):
         ref = osm_ring[ni]
         decided = ref in decisions and decisions[ref].action == "delete"
+        if ref in node_place:  # another way keeps this shared node
+            continue
         if decided or (ni not in matched_osm and node_way_count.get(ref, 0) <= 1 and ref not in tagged_nodes):
             node_deletes.append((ref, node_versions.get(ref, 1)))
 
@@ -615,6 +628,8 @@ def osm_geometry_edit_osc(
     way_tags: dict[int, dict],
     next_node_id: list[int],
     decisions: dict[int, NodeDecision] | None = None,
+    new_node_at: dict[tuple[float, float], int] | None = None,
+    node_place: dict[int, tuple[float, float]] | None = None,
 ):
     """In-place way update for the shape the user drew over an OSM-only way; unsafe nodes are detached.
 
@@ -625,7 +640,7 @@ def osm_geometry_edit_osc(
     return _update_geometry_osc(
         osm_id, osm_version, edit_geom, osm_geom, tags,
         way_nodes, node_coords, node_versions, node_way_count, tagged_nodes, node_to_ways, way_tags,
-        next_node_id, decisions,
+        next_node_id, decisions, new_node_at, node_place,
     )
 
 
@@ -778,6 +793,7 @@ def _osc_write(
     geom_way_modifies: list[tuple[str, int, list[int], dict]] = (),  # (osm_id, ver, nd_refs, tags)
     next_node_id: list[int] | None = None,        # counter for new building-create node IDs
     way_nodes: dict[int, list[int]] | None = None,  # way_id → refs, so tag-only way modifies keep their nodes
+    node_at: dict[tuple[float, float], int] | None = None,  # (lon, lat) → existing node a new way may use
 ) -> None:
     if next_node_id is None:
         next_node_id = [-1]
@@ -793,21 +809,24 @@ def _osc_write(
                 "id": str(nid), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
                 "version": "1", "action": "create",
             })
-        # New building features (nodes + ways)
+        # New building features (nodes + ways); touching buildings share their corner nodes
         way_id_counter = [-1]
+        node_by_place: dict[tuple[float, float], int] = dict(node_at or {})
         for tags, geom in way_creates:
             coords = _geom_to_exterior_coords(geom)
             if not coords:
                 continue
             nd_ids: list[str] = []
             for lon, lat in coords:
-                nid = next_node_id[0]
-                next_node_id[0] -= 1
-                ET.SubElement(create_el, "node", attrib={
-                    "id": str(nid), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
-                    "version": "1", "action": "create",
-                })
-                nd_ids.append(str(nid))
+                place = (round(lon, 7), round(lat, 7))
+                if place not in node_by_place:  # else: a new building touching this one, or a reshaped OSM one
+                    node_by_place[place] = next_node_id[0]
+                    next_node_id[0] -= 1
+                    ET.SubElement(create_el, "node", attrib={
+                        "id": str(node_by_place[place]), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
+                        "version": "1", "action": "create",
+                    })
+                nd_ids.append(str(node_by_place[place]))
             w = ET.SubElement(create_el, "way", attrib={
                 "id": str(way_id_counter[0]), "version": "1", "action": "create",
             })
@@ -998,7 +1017,7 @@ def _run(
     # Reverse index for adjacency checks: node_id → [way_ids]
     node_to_ways: dict[int, list[int]] = {}
     for wid, refs in way_nodes.items():
-        for ref in refs:
+        for ref in set(refs):  # a closed ring lists its first node twice
             node_to_ways.setdefault(ref, []).append(wid)
 
     # Load existing resolutions
@@ -1102,6 +1121,8 @@ def _run(
     osc_geom_modifies: list[tuple[str, int, list[int], dict]] = []  # (osm_id, ver, nd_refs, tags)
     geometry_sources: list[str] = []  # DBSN `source` of every way whose geometry is modified in place
     next_node_id = [-1]  # shared counter; geometry updates decrement first
+    new_node_at: dict[tuple[float, float], int] = {}  # (lon, lat) → new node there, reused by every way
+    node_place: dict[int, tuple[float, float]] = {}  # existing node → where this changeset moves it, once
     n_identical = 0  # zero-delta matches dropped from review
 
     def _shared_node_info(osm_id: str) -> tuple[int, str]:
@@ -1160,7 +1181,7 @@ def _run(
                     osm_id, osm_version, dbsn_geom, osm_geom, merged,
                     way_nodes, node_coords, node_versions,
                     node_way_count, tagged_nodes, node_to_ways, way_tags,
-                    next_node_id,
+                    next_node_id, new_node_at=new_node_at, node_place=node_place,
                 )
                 if geom_result:
                     nc, nm, nd, wm = geom_result
@@ -1299,7 +1320,7 @@ def _run(
                         osm_id, version, dbsn_geom_l, osm_geom, final_tags,
                         way_nodes, node_coords, node_versions,
                         node_way_count, tagged_nodes, node_to_ways, way_tags,
-                        next_node_id,
+                        next_node_id, new_node_at=new_node_at, node_place=node_place,
                     )
                 if geom_result:
                     nc, nm, nd, wm = geom_result
@@ -1363,7 +1384,7 @@ def _run(
             geom_result = edit_geom is not None and osm_geometry_edit_osc(
                 osm_id, version, final_tags, edit_geom, osm_geom,
                 way_nodes, node_coords, node_versions, node_way_count, tagged_nodes, node_to_ways, way_tags,
-                next_node_id, node_decisions(res),
+                next_node_id, node_decisions(res), new_node_at, node_place,
             )
             if geom_result:
                 nc, nm, nd, wm = geom_result
@@ -1393,7 +1414,7 @@ def _run(
             geom_result = edit_geom is not None and osm_geometry_edit_osc(
                 osm_id, version, final_tags, edit_geom, osm_geom,
                 way_nodes, node_coords, node_versions, node_way_count, tagged_nodes, node_to_ways, way_tags,
-                next_node_id, decisions,
+                next_node_id, decisions, new_node_at, node_place,
             )
             if geom_result:
                 nc, nm, nd, wm = geom_result
@@ -1472,11 +1493,17 @@ def _run(
     n_conflated = _write_review(conflated, "_conflated.osm")
     n_ambiguous = _write_review(ambiguous, "_ambiguous.osm", show_unsafe_nodes=True)
     osc_all_creates = [*new_features, *osc_replace_creates]
+    # A node the changeset moves to where a new building's corner is: the new way uses it, so touching
+    # buildings are joined. Only when nothing but buildings use it, and only when it is moved here:
+    # an untouched node is not part of this changeset.
+    for node_id, _version, lon, lat, _tags in osc_node_modifies:
+        if node_id not in tagged_nodes and all("building" in way_tags[way] for way in node_to_ways[node_id]):
+            new_node_at.setdefault((round(lon, 7), round(lat, 7)), node_id)
     _osc_write(
         _out(code, date, "_changes.osc", out_slug),
         osc_all_creates, osc_way_tag_modifies, osc_way_deletes,
         osc_node_creates, osc_node_modifies, osc_node_deletes,
-        osc_geom_modifies, next_node_id, way_nodes,
+        osc_geom_modifies, next_node_id, way_nodes, new_node_at,
     )
     _out(code, date, "_changeset.txt", out_slug).write_text(
         changeset_text(
@@ -1580,7 +1607,7 @@ class ConflateTask(Task):
             print(f"  [edits  ] {p['code']}: absorbed {n} resolutions from "
                   f"{', '.join(edited_sibling(f).name for f in pending)}")
         # an `_edited` copy nobody saved holds no edits: refresh it, or JOSM keeps showing the previous run
-        stale = unedited_copies([f for f in self._review_files() if f.exists()])
+        stale = unsaved_copies([f for f in self._review_files() if f.exists()])
         _run(p, "conflate" in self._overwrite_steps or bool(pending), self._area, config, specificity,
              review_identical=self._review_identical, osm_area=self._osm_area, layer_names=self._layer_names)
         for f in (*pending, *stale):  # absorbed edits live in the resolutions now: hand back a fresh copy

@@ -196,7 +196,7 @@ Useful flags:
 
 | File | Contents |
 |---|---|
-| `_changes.osc` | OSC change file: `create` for new buildings, `modify` for tag and geometry updates. Deletes are only emitted when a triage decision explicitly requests one (see below). A way's `source` tag is kept only where the OSM geometry is kept; geometry that comes from DBSN (created, replaced or hand edited) carries none, the changeset does. |
+| `_changes.osc` | OSC change file: `create` for new buildings, `modify` for tag and geometry updates. Deletes are only emitted when a triage decision explicitly requests one (see below). A way's `source` tag is kept only where the OSM geometry is kept; geometry that comes from DBSN (created, replaced or hand edited) carries none, the changeset does. Touching buildings share their corner nodes. A way that is reshaped keeps a shared corner node when it is the first of its ways to be moved; a later way that wants that node at another corner gets a new node there. A node the reshaped way no longer uses is deleted when no other way uses it and it has no tags. |
 | `_changeset.txt` | Changeset tags to paste into the upload dialog (an osmChange file cannot carry them): `comment=` computed from the counts (`Added 55 features, updated 15 features`; with resolutions: `Reviewed import: added 55 features, updated 15 features (3 skipped, 15 reshaped)`, counting skipped, reshaped, deleted and kept OSM) and `source=`, the DBSN `source` values of every created or geometry-modified feature, `;`-joined without duplicates, the bare `Regione` named after the province's region (`Regione Veneto`). |
 | `_new.osm` | DBSN features with no OSM match — will be created on upload |
 | `_ambiguous.osm` | Feature pairs that need human review (see below) |
