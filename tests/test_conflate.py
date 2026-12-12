@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import socket
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
 
 from shapely.geometry import box
+from shapely.geometry import mapping
 
 from dbsn import conflate
 from dbsn.conflate import (
@@ -29,10 +31,46 @@ from dbsn.conflate import (
 from dbsn.match import match_features
 from dbsn.tag_merge import merge_tags
 from utils.dag import Result
+from utils.writers import write_osm_items
 
 # ---------------------------------------------------------------------------
 # has_part groups (a matched DBSN feature with contained OSM parts is ambiguity)
 # ---------------------------------------------------------------------------
+
+def _kept_shared_node_pair(tmp_path, monkeypatch, suffix):
+    """Run conflation on one DBSN building whose OSM way shares a node with a road and was decided `keep_osm`.
+
+    Returns the (tags, geom) features of the review file `suffix` names.
+    """
+    square = box(12.0, 45.0, 12.0001, 45.0001)
+    way_nodes = {1: [1, 2, 3, 4, 1], 9: [4, 5]}
+    node_coords = {1: (12.0, 45.0), 2: (12.0001, 45.0), 3: (12.0001, 45.0001), 4: (12.0, 45.0001),
+                   5: (12.0, 45.1)}
+    monkeypatch.setattr(conflate, "_parse_osm", lambda *a, **k: (
+        [("w1", {"amenity": "parking"}, square, 1)],
+        {1: 1, 2: 1, 3: 1, 4: 2, 5: 1}, set(), way_nodes, {1: {"amenity": "parking"}, 9: {"highway": "service"}},
+        node_coords, {n: 1 for n in node_coords}, [],
+    ))
+    monkeypatch.setattr(conflate, "OSM_DIR", tmp_path)
+    monkeypatch.setattr(conflate, "find_pbf", lambda *a: tmp_path / "area.osm.pbf")
+    monkeypatch.setattr(conflate, "_out", lambda code, date, suffix, *a: tmp_path / suffix)
+    write_osm_items([(mapping(square), {"building": "residential", "ref:dbsn": "A"})],
+                    tmp_path / "XX_0000-00-00_edifc.osm")  # the name the run looks for: code, date, layer slug
+    (tmp_path / "_resolutions.json").write_text(json.dumps({"w1": {"decision": "keep_osm"}}), encoding="utf-8")
+    conflate._run({"code": "XX", "date": "0000-00-00", "region": "Veneto"}, True, None, {}, conflate._load_specificity())
+
+    return [(tags, geom) for _, tags, geom in conflate._parse_dbsn(tmp_path / suffix)]
+
+
+def test_kept_osm_way_of_a_shared_node_pair_lets_the_dbsn_feature_be_new(tmp_path, monkeypatch):
+    features = _kept_shared_node_pair(tmp_path, monkeypatch, "_new.osm")
+
+    assert [tags.get("ref:dbsn") for tags, _ in features] == ["A"]
+
+
+def test_kept_osm_way_of_a_shared_node_pair_leaves_the_way_out_of_ambiguous(tmp_path, monkeypatch):
+    assert _kept_shared_node_pair(tmp_path, monkeypatch, "_ambiguous.osm") == []
+
 
 def test_resolve_has_part_takes_a_dbsn_with_a_contained_osm_part_out_of_the_pairs():
     dbsn_geoms = {"A": box(0, 0, 10, 10), "B": box(20, 0, 30, 10)}
