@@ -10,7 +10,7 @@ import pytest
 from shapely import from_wkt, to_wkt
 from shapely.geometry import MultiPolygon, box, mapping
 
-from dbsn.edits import absorb_edits, diff_edited, drop_edited_copies, edited_sibling, unedited_copies
+from dbsn.edits import absorb_edits, diff_edited, drop_edited_copies, edited_sibling, unedited_copies, unsaved_copies
 from utils.writers import write_osm_items
 
 
@@ -606,6 +606,21 @@ def test_unedited_copies_are_the_edited_siblings_not_saved_since_the_original_wa
     os.utime(edited_sibling(fresh), ns=(stamp, stamp))  # a fresh copy keeps the original's mtime
 
     assert unedited_copies([saved, unsaved, fresh, no_copy]) == [unsaved]
+
+
+def test_unsaved_copies_include_the_fresh_copy_but_not_a_saved_one(tmp_path):
+    saved, unsaved, fresh = (tmp_path / f"VE_{n}.osm" for n in ("new", "conflated", "ambiguous"))
+    for path in (saved, unsaved, fresh):
+        _write(path, [_bldg("A", A)])
+        _write(edited_sibling(path), [_bldg("A", A)])
+    stamp = saved.stat().st_mtime_ns
+    for path in (saved, unsaved, fresh):
+        os.utime(path, ns=(stamp, stamp))
+    os.utime(edited_sibling(saved), ns=(stamp + 10**9, stamp + 10**9))
+    os.utime(edited_sibling(unsaved), ns=(stamp - 10**9, stamp - 10**9))
+    os.utime(edited_sibling(fresh), ns=(stamp, stamp))
+
+    assert unsaved_copies([saved, unsaved, fresh]) == [unsaved, fresh]
 
 
 def test_new_feature_untouched_yields_nothing(tmp_path):

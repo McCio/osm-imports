@@ -200,6 +200,18 @@ def unedited_copies(review_files: list[Path]) -> list[Path]:
     ]
 
 
+def unsaved_copies(review_files: list[Path]) -> list[Path]:
+    """Review files whose `_edited` sibling was not saved since the file was written (older or fresh copy).
+
+    Taken before a regeneration: the fresh copies become older than the new file, so `unedited_copies` would
+    only see them on the next run.
+    """
+    return [
+        p for p in review_files
+        if edited_sibling(p).exists() and edited_sibling(p).stat().st_mtime_ns <= p.stat().st_mtime_ns
+    ]
+
+
 def absorb_edits(review_files: list[Path], resolutions_path: Path) -> int:
     """Merge the edits of each review file's `_edited` sibling into the resolutions file.
 
