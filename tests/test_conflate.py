@@ -791,6 +791,129 @@ def test_two_reshaped_ways_share_the_node_one_of_them_creates():
     assert set(node_at) == edge
 
 
+_NEAR = 2.7e-7  # degrees of latitude: 3 cm, under the 5 cm at which iD reports two nodes of a building as too close
+_FAR = 1e-4  # about 11 m
+
+
+def _square_ring_with_a_near_pair(pos_b=(12.0, 45.0 + _NEAR)):
+    """Ring 1-2-3-4 with node 2 three centimetres from node 1; positions by node id."""
+    ring = [1, 2, 3, 4]
+    pos = {1: (12.0, 45.0), 2: pos_b, 3: (12.0 + _FAR, 45.0 + _FAR), 4: (12.0, 45.0 + _FAR)}
+    return ring, pos
+
+
+def test_merge_close_nodes_joins_two_unshared_nodes_at_the_midpoint():
+    ring, pos = _square_ring_with_a_near_pair()
+
+    dropped, moved = conflate.merge_close_nodes([ring], pos, fixed=set())
+
+    assert ring == [1, 3, 4]
+    assert (dropped, moved) == ({2}, {1})
+    assert pos[1] == pytest.approx((12.0, 45.0 + _NEAR / 2))
+
+
+def test_merge_close_nodes_keeps_the_node_another_way_uses():
+    ring, pos = _square_ring_with_a_near_pair()
+    other = [2, 5, 6]  # node 2 is also a corner of another ring
+    pos.update({5: (13.0, 45.0), 6: (13.0, 46.0)})
+
+    dropped, moved = conflate.merge_close_nodes([ring, other], pos, fixed=set())
+
+    assert ring == [2, 3, 4]
+    assert other == [2, 5, 6]
+    assert (dropped, moved) == ({1}, set())
+    assert pos[2] == (12.0, 45.0 + _NEAR)  # not moved: it stays where the other way has it
+
+
+def test_merge_close_nodes_keeps_a_fixed_node_such_as_a_tagged_one():
+    ring, pos = _square_ring_with_a_near_pair()
+
+    dropped, moved = conflate.merge_close_nodes([ring], pos, fixed={1})
+
+    assert ring == [1, 3, 4]
+    assert (dropped, moved) == ({2}, set())
+    assert pos[1] == (12.0, 45.0)
+
+
+def test_merge_close_nodes_leaves_two_nodes_that_are_both_used_elsewhere():
+    ring, pos = _square_ring_with_a_near_pair()
+    other = [1, 2, 5]
+    pos[5] = (13.0, 45.0)
+
+    assert conflate.merge_close_nodes([ring, other], pos, fixed=set()) == (set(), set())
+    assert ring == [1, 2, 3, 4]
+
+
+def test_merge_close_nodes_checks_the_pair_that_closes_the_ring():
+    ring = [1, 2, 3, 4]
+    pos = {1: (12.0, 45.0), 2: (12.0 + _FAR, 45.0), 3: (12.0 + _FAR, 45.0 + _FAR), 4: (12.0, 45.0 + _NEAR)}
+
+    dropped, _moved = conflate.merge_close_nodes([ring], pos, fixed=set())
+
+    assert len(ring) == 3
+    assert len(dropped) == 1
+
+
+def test_merge_close_nodes_never_leaves_fewer_than_three_nodes():
+    ring = [1, 2, 3]
+    pos = {1: (12.0, 45.0), 2: (12.0, 45.0 + _NEAR), 3: (12.0 + _FAR, 45.0)}
+
+    assert conflate.merge_close_nodes([ring], pos, fixed=set()) == (set(), set())
+    assert ring == [1, 2, 3]
+
+
+def test_osc_creates_one_node_for_two_corners_of_a_new_building_that_are_too_near(tmp_path):
+    osc = tmp_path / "x.osc"
+    shape = Polygon([(12.0, 45.0), (12.0 + _FAR, 45.0), (12.0 + _FAR, 45.0 + _FAR),
+                     (12.0 + _FAR, 45.0 + _FAR + _NEAR), (12.0, 45.0 + _FAR)])
+
+    merged = conflate._osc_write(osc, [({"building": "yes"}, shape)], [], [])
+
+    root = ET.parse(osc).getroot()
+    refs = [nd.get("ref") for nd in root.find("create/way").findall("nd")]
+    assert merged == 1
+    assert len(root.findall("create/node")) == 4
+    assert len(set(refs)) == 4
+    assert {n.get("id") for n in root.findall("create/node")} == set(refs)  # no node left without a way
+
+
+def test_osc_deletes_the_existing_node_of_a_reshaped_way_that_is_merged_away(tmp_path):
+    # way 7 is reshaped onto a ring whose first two corners, nodes 5 and 6, are 3 cm apart
+    osc = tmp_path / "x.osc"
+    ring, pos = _square_ring_with_a_near_pair()
+    ring, pos = [5, 6, 7, 8], {5 + i - 1: p for i, p in pos.items()}
+
+    conflate._osc_write(
+        osc, [], [], [],
+        node_modifies=[(n, 2, *pos[n], {}) for n in ring],
+        geom_way_modifies=[("w9", 4, ring, {"building": "yes"})],
+        node_coords=pos, node_way_count={n: 1 for n in ring},
+    )
+
+    root = ET.parse(osc).getroot()
+    modified = {n.get("id"): (float(n.get("lon")), float(n.get("lat"))) for n in root.findall("modify/node")}
+    assert [n.get("id") for n in root.findall("delete/node")] == ["6"]
+    assert set(modified) == {"5", "7", "8"}  # the node deleted is not also modified
+    assert modified["5"][1] == pytest.approx(45.0 + _NEAR / 2, abs=1e-7)
+    assert [nd.get("ref") for nd in root.find("modify/way").findall("nd")] == ["5", "7", "8", "5"]
+
+
+def test_osc_keeps_an_existing_node_that_another_way_outside_the_changeset_uses(tmp_path):
+    osc = tmp_path / "x.osc"
+    ring, pos = [5, 6, 7, 8], {5 + i - 1: p for i, p in _square_ring_with_a_near_pair()[1].items()}
+
+    conflate._osc_write(
+        osc, [], [], [],
+        node_modifies=[(n, 2, *pos[n], {}) for n in ring],
+        geom_way_modifies=[("w9", 4, ring, {"building": "yes"})],
+        node_coords=pos, node_way_count={5: 2, 6: 1, 7: 1, 8: 1},  # node 5 also belongs to an untouched way
+    )
+
+    root = ET.parse(osc).getroot()
+    assert [n.get("id") for n in root.findall("delete/node")] == ["6"]
+    assert [nd.get("ref") for nd in root.find("modify/way").findall("nd")] == ["5", "7", "8", "5"]
+    assert {n.get("id"): float(n.get("lat")) for n in root.findall("modify/node")}["5"] == 45.0  # not moved
+
 
 def test_osc_source_kept_when_osm_geometry_kept_and_dropped_when_geometry_applied(tmp_path):
     tags = {"building": "yes", "source": "survey", "ref:dbsn": "A"}

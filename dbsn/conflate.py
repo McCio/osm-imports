@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -782,6 +783,56 @@ def changeset_text(n_create: int, n_modify: int, n_delete: int, sources: list[st
     return f"comment={comment}\n" + (f"source={source}\n" if source else "")
 
 
+_CLOSE_NODES_M = 0.05  # iD (validations/close_nodes) reports two consecutive nodes of a building this close
+
+
+def _too_near(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    """Judged on the 1e-7 degree places OSM keeps, like iD."""
+    a, b = (round(a[0], 7), round(a[1], 7)), (round(b[0], 7), round(b[1], 7))
+    lon_m = math.cos(math.radians(a[1])) * _M_PER_DEG
+    return math.hypot((a[0] - b[0]) * lon_m, (a[1] - b[1]) * _M_PER_DEG) <= _CLOSE_NODES_M
+
+
+def merge_close_nodes(
+    rings: list[list[int]],  # node ids per way, no closing duplicate; edited in place
+    pos: dict[int, tuple[float, float]],  # node → (lon, lat); a node that absorbs its neighbour moves to the midpoint
+    fixed: set[int],  # nodes that must neither move nor go: tagged, or used by a way outside `rings`
+) -> tuple[set[int], set[int]]:
+    """Merge consecutive nodes of a ring that iD would report as too close. Returns (dropped, moved) nodes.
+
+    The node that other rings or `fixed` use is kept and the other replaced by it; when neither is used
+    elsewhere they merge at the midpoint; when both are, they stay. A ring never goes below three nodes.
+    """
+    users = Counter(n for ring in rings for n in set(ring))
+
+    def shared(n: int) -> bool:
+        return n in fixed or users[n] > 1
+
+    dropped: set[int] = set()
+    moved: set[int] = set()
+    for ring in rings:
+        merged = True
+        while merged and len(ring) > 3:
+            merged = False
+            for i, a in enumerate(ring):
+                b = ring[(i + 1) % len(ring)]
+                if a == b or a not in pos or b not in pos or not _too_near(pos[a], pos[b]):
+                    continue
+                if shared(a) and shared(b):
+                    continue
+                keep, drop = (b, a) if shared(b) and not shared(a) else (a, b)
+                if not shared(keep):
+                    pos[keep] = ((pos[a][0] + pos[b][0]) / 2, (pos[a][1] + pos[b][1]) / 2)
+                    moved.add(keep)
+                ring.remove(drop)
+                users[drop] -= 1
+                if not users[drop]:
+                    dropped.add(drop)
+                merged = True
+                break
+    return dropped, moved - dropped
+
+
 def _osc_write(
     path: Path,
     way_creates: list[tuple[dict, Any]],         # (tags, geom) — new building features
@@ -794,45 +845,62 @@ def _osc_write(
     next_node_id: list[int] | None = None,        # counter for new building-create node IDs
     way_nodes: dict[int, list[int]] | None = None,  # way_id → refs, so tag-only way modifies keep their nodes
     node_at: dict[tuple[float, float], int] | None = None,  # (lon, lat) → existing node a new way may use
-) -> None:
+    node_coords: dict[int, tuple[float, float]] | None = None,  # existing nodes' places, for the too-near check
+    node_way_count: dict[int, int] | None = None,  # existing node → ways using it, ditto
+    tagged_nodes: dict[int, dict] | None = None,  # existing nodes with tags, ditto
+) -> int:
+    """Write the osmChange; returns how many nodes `merge_close_nodes` removed."""
     if next_node_id is None:
         next_node_id = [-1]
+    node_coords, node_way_count, tagged_nodes = node_coords or {}, node_way_count or {}, tagged_nodes or {}
     root = ET.Element("osmChange", attrib={"version": "0.6"})
 
+    # --- nodes and rings of the new buildings; touching buildings share their corner nodes ---
+    node_pos = {nid: (lon, lat) for nid, lon, lat in node_creates}  # created nodes (geometry updates first)
+    node_by_place: dict[tuple[float, float], int] = dict(node_at or {})
+    create_rings: list[tuple[dict, list[int]]] = []
+    for tags, geom in way_creates:
+        ids: list[int] = []
+        for lon, lat in _geom_to_exterior_coords(geom):
+            place = (round(lon, 7), round(lat, 7))
+            if place not in node_by_place:  # else: a new building touching this one, or a reshaped OSM one
+                node_by_place[place] = next_node_id[0]
+                next_node_id[0] -= 1
+                node_pos[node_by_place[place]] = (lon, lat)
+            ids.append(node_by_place[place])
+        if ids:
+            create_rings.append((tags, ids))
+
+    # --- nodes too near for iD: merged before anything is written ---
+    modified = {n[0]: n for n in node_modifies}
+    geom_rings = [list(refs) for _, _, refs, _ in geom_way_modifies]
+    rings = [*(ids for _, ids in create_rings), *geom_rings]
+    in_changeset = Counter(n for ring in geom_rings for n in set(ring))
+    mod_pos = {n: (lon, lat) for n, _v, lon, lat, _t in node_modifies}
+    pos = {n: p for ring in rings for n in ring
+           if (p := node_pos.get(n) or mod_pos.get(n) or node_coords.get(n))}
+    # an existing node stays as it is when this changeset does not move it, it has tags, or a way outside
+    # the reshaped ones uses it
+    fixed = {n for n in pos if n > 0 and (n not in modified or modified[n][4] or n in tagged_nodes
+                                          or node_way_count.get(n, 0) > in_changeset[n])}
+    dropped, moved = merge_close_nodes(rings, pos, fixed)
+    node_deletes = [*node_deletes, *((n, modified[n][1]) for n in sorted(dropped) if n in modified)]
+
     # --- create ---
-    has_creates = way_creates or node_creates
+    has_creates = create_rings or node_pos
     if has_creates:
         create_el = ET.SubElement(root, "create")
-        # Geometry-update new nodes first (IDs already assigned)
-        for nid, lon, lat in node_creates:
-            ET.SubElement(create_el, "node", attrib={
-                "id": str(nid), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
-                "version": "1", "action": "create",
-            })
-        # New building features (nodes + ways); touching buildings share their corner nodes
-        way_id_counter = [-1]
-        node_by_place: dict[tuple[float, float], int] = dict(node_at or {})
-        for tags, geom in way_creates:
-            coords = _geom_to_exterior_coords(geom)
-            if not coords:
-                continue
-            nd_ids: list[str] = []
-            for lon, lat in coords:
-                place = (round(lon, 7), round(lat, 7))
-                if place not in node_by_place:  # else: a new building touching this one, or a reshaped OSM one
-                    node_by_place[place] = next_node_id[0]
-                    next_node_id[0] -= 1
-                    ET.SubElement(create_el, "node", attrib={
-                        "id": str(node_by_place[place]), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
-                        "version": "1", "action": "create",
-                    })
-                nd_ids.append(str(node_by_place[place]))
-            w = ET.SubElement(create_el, "way", attrib={
-                "id": str(way_id_counter[0]), "version": "1", "action": "create",
-            })
-            way_id_counter[0] -= 1
+        for nid, (lon, lat) in node_pos.items():
+            if nid not in dropped:
+                lon, lat = pos.get(nid, (lon, lat))
+                ET.SubElement(create_el, "node", attrib={
+                    "id": str(nid), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
+                    "version": "1", "action": "create",
+                })
+        for way_id, (tags, nd_ids) in enumerate(create_rings, start=1):
+            w = ET.SubElement(create_el, "way", attrib={"id": str(-way_id), "version": "1", "action": "create"})
             for ref in [*nd_ids, nd_ids[0]]:  # close ring
-                ET.SubElement(w, "nd", attrib={"ref": ref})
+                ET.SubElement(w, "nd", attrib={"ref": str(ref)})
             for k, v in _osc_tags(tags).items():
                 ET.SubElement(w, "tag", attrib={"k": k, "v": str(v)})
 
@@ -842,6 +910,10 @@ def _osc_write(
         modify_el = ET.SubElement(root, "modify")
         # Node moves first so way nd-refs resolve correctly
         for node_id, version, lon, lat, tags in node_modifies:
+            if node_id in dropped:
+                continue
+            if node_id in moved:
+                lon, lat = pos[node_id]
             node_el = ET.SubElement(modify_el, "node", attrib={
                 "id": str(node_id), "version": str(version), "action": "modify",
                 "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
@@ -849,7 +921,7 @@ def _osc_write(
             for k, v in _osc_tags(tags, keep_source=True).items():  # a node modify replaces all tags
                 ET.SubElement(node_el, "tag", attrib={"k": k, "v": str(v)})
         # Way geometry updates (nd refs + tags)
-        for osm_id, version, nd_refs, tags in geom_way_modifies:
+        for (osm_id, version, _old_refs, tags), nd_refs in zip(geom_way_modifies, geom_rings, strict=True):
             raw_id = osm_id[1:]
             w = ET.SubElement(modify_el, "way", attrib={
                 "id": raw_id, "version": str(version), "action": "modify",
@@ -889,6 +961,7 @@ def _osc_write(
     with path.open("w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
         tree.write(f, encoding="unicode")
+    return len(dropped)
 
 
 def _geom_to_exterior_coords(geom) -> list[tuple[float, float]]:
@@ -1499,12 +1572,14 @@ def _run(
     for node_id, _version, lon, lat, _tags in osc_node_modifies:
         if node_id not in tagged_nodes and all("building" in way_tags[way] for way in node_to_ways[node_id]):
             new_node_at.setdefault((round(lon, 7), round(lat, 7)), node_id)
-    _osc_write(
+    n_merged = _osc_write(
         _out(code, date, "_changes.osc", out_slug),
         osc_all_creates, osc_way_tag_modifies, osc_way_deletes,
         osc_node_creates, osc_node_modifies, osc_node_deletes,
-        osc_geom_modifies, next_node_id, way_nodes, new_node_at,
+        osc_geom_modifies, next_node_id, way_nodes, new_node_at, node_coords, node_way_count, tagged_nodes,
     )
+    if n_merged:
+        print(f"  [nodes  ] {code}: merged {n_merged} node(s) that were 5 cm or less from the next one in their way")
     _out(code, date, "_changeset.txt", out_slug).write_text(
         changeset_text(
             len(osc_all_creates), len(osc_way_tag_modifies) + len(osc_geom_modifies), len(osc_way_deletes),
