@@ -200,7 +200,7 @@ Useful flags:
 | `_changeset.txt` | Changeset tags to paste into the upload dialog (an osmChange file cannot carry them): `comment=` computed from the counts (`Added 55 features, updated 15 features`; with resolutions: `Reviewed import: added 55 features, updated 15 features (3 skipped, 15 reshaped)`, counting skipped, reshaped, deleted and kept OSM) and `source=`, the DBSN `source` values of every created or geometry-modified feature, `;`-joined without duplicates, the bare `Regione` named after the province's region (`Regione Veneto`). |
 | `_new.osm` | DBSN features with no OSM match — will be created on upload |
 | `_ambiguous.osm` | Feature pairs that need human review (see below) |
-| `_osm_only.osm` | OSM features with no DBSN match (kept for reference; not in the change file) |
+| `_osm_only.osm` | OSM features left as they are: no DBSN match, or kept by a decision (not in the change file unless you edit them, see below) |
 | `_resolutions.json` | Append-only decision log written by `dbsn-triage` |
 
 ### What goes to `_ambiguous.osm`
@@ -221,7 +221,7 @@ A DBSN shape and the OSM way describe the same object, but the OSM way is connec
 
 Decide it in `_ambiguous_edited.osm`. The two outcomes are:
 
-- **Keep the OSM way and import the DBSN footprint beside it**: set `note:conflate:decision=keep` on either member and leave both in the layer. The OSM way is untouched, and the DBSN feature is added as a new object with its own tags. Choose this when the OSM way is not a plain building outline, for example an `amenity=parking` area that uses the building's outline, or a way that belongs to a road or an address.
+- **Keep the OSM way and import the DBSN footprint beside it**: set `note:conflate:decision=keep` on either member and leave both in the layer. The OSM way is untouched, and the DBSN feature is added as a new object with its own tags. Choose this when the OSM way is not a plain building outline, for example an `amenity=parking` area that uses the building's outline, or a way that belongs to a road or an address. The OSM way moves to `_osm_only.osm`, where you can still edit it (see [Reviewing `_osm_only.osm`](#reviewing-_osm_onlyosm)).
 - **Delete the OSM way**: delete its member, or set `note:conflate:decision=delete` on it. The way is deleted in OSM, and the DBSN feature is added as a new object with its own tags. When the way was the only user of a node that is not tagged, the node is deleted too.
 
 Before you decide, check what you are deleting. The DBSN feature is added with DBSN tags only, so any tag that exists only on the OSM way is lost with it unless you add it to the DBSN member: the tags of the kept member are not copied over.
@@ -240,7 +240,7 @@ Deleting the OSM member does **not** mean `match` for a shared-node pair, unlike
 
 | Decision | Effect on next run's `.osc` |
 |---|---|
-| `keep_osm` | Pair excluded from future ambiguous; no new OSC action (initial tag modify already emitted) |
+| `keep_osm` | Pair excluded from future ambiguous; the OSM way is left as it is and listed in `_osm_only.osm` |
 | `replace` | Delete old OSM way + create DBSN geometry |
 | `delete` | Delete old OSM way |
 | `tag_update` | Modify OSM way with your chosen tags (overrides auto-merge) |
@@ -287,18 +287,20 @@ Each pair is one feature: DBSN shape, merged tags, `ref:dbsn`, and the OSM mate 
 
 - a pair whose tags or shape you change gets your tags and shape on the OSM way's modify (`-key` deletions and `geometry` WKT recorded in `_resolutions.json` under `dbsn:<classid>`); a tag you set resolves a `note:conflate:<key>` conflict on that key;
 - a pair you delete deletes its OSM way and the DBSN feature is not imported;
-- to leave OSM alone instead, set `note:conflate:decision=keep` on the pair and leave it in the layer: OSM is untouched, the DBSN feature is not imported, and any other edit of that pair is ignored (`undecided` is no instruction; any other value warns and counts as keep). Do not delete it: JOSM drops deleted pairs from the saved file, tag included, so it reads as a plain removal;
+- to leave OSM alone instead, set `note:conflate:decision=keep` on the pair and leave it in the layer: OSM is untouched, the DBSN feature is not imported, and any other edit of that pair is ignored (`undecided` is no instruction; any other value warns and counts as keep). Do not delete it: JOSM drops deleted pairs from the saved file, tag included, so it reads as a plain removal. On the next run the OSM way is listed in `_osm_only.osm`, where its tags and shape can be edited like any other feature there;
 - a pair merged from several DBSN features (`merged=a|b` in the note) is handled as a whole: none of its DBSN features reappear in `_new.osm`.
 
 ### Reviewing `_osm_only.osm`
 
 Look features up in `dbsn-triage` (`osm:wXXX`) and record `delete` or `tag_update` interactively.
 
-Alternatively edit `_osm_only_edited.osm`, save, re-run `dbsn-conflate`. A feature that stays in the layer is left alone in OSM; edit it only to change it:
+Alternatively edit `_osm_only_edited.osm`, save, re-run `dbsn-conflate`. A feature that stays in the layer is left alone in OSM; edit it only to change it. This includes a way you kept with `note:conflate:decision=keep`, which is listed here after the run that applied the decision:
 
 - a feature you delete is deleted in OSM;
 - a feature whose tags you change gets a tag-only modify (`-key` deletions recorded in `_resolutions.json`, keyed by `wXXX`);
 - a feature whose shape you change is moved in place (same way id and history, `geometry` WKT recorded in `_resolutions.json`), and the changeset names no `source` for it. Relation shapes are not moved: the tag edit goes out, your shape appears in `_ambiguous.osm` with `note:conflate=geometry_unsafe`.
+
+A feature you edited stays in `_osm_only.osm` with its current shape, so it can be edited again.
 
 **Unsafe nodes.** A node of the way that is tagged, or shared with a highway, waterway, railway, natural, public transport or route way, is written as a node of its own with its OSM tags, `osm:id=nXXX`, `note:conflate:unsafe=detach` and `note:conflate:unsafe_reason` (`tagged`, `shared`, `tagged+shared`; `shared_node_ids` names the other ways). Find them in JOSM with `type:node "note:conflate:unsafe"=*`. What happens to such a node when your edit moves its vertex is the value of `note:conflate:unsafe`:
 

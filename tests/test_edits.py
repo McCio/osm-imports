@@ -7,7 +7,7 @@ import os
 import xml.etree.ElementTree as ET
 
 import pytest
-from shapely import from_wkt
+from shapely import from_wkt, to_wkt
 from shapely.geometry import MultiPolygon, box, mapping
 
 from dbsn.edits import absorb_edits, diff_edited, drop_edited_copies, edited_sibling, unedited_copies
@@ -557,6 +557,20 @@ def test_absorb_keeps_existing_entries_and_newest_tag_edit_wins(tmp_path):
         "w1": {"decision": "keep_osm"},
         "dbsn:A": {"tags": {"name": "X", "-height": ""}},
         "dbsn:B": {"decision": "skip"},
+    }
+
+
+def test_absorb_keeps_the_decision_of_an_edited_osm_way(tmp_path):
+    original, resolutions = tmp_path / "VE_osm_only.osm", tmp_path / "VE_resolutions.json"
+    moved = box(12.0005, 45.0, 12.0015, 45.001)
+    _write(original, [_osm("w1", A)])
+    _write(tmp_path / "VE_osm_only_edited.osm", [_osm("w1", moved)])
+    resolutions.write_text(json.dumps({"w1": {"decision": "keep_osm"}}))
+
+    absorb_edits([original], resolutions)
+
+    assert json.loads(resolutions.read_text()) == {
+        "w1": {"decision": "keep_osm", "geometry": to_wkt(moved, rounding_precision=7)},
     }
 
 

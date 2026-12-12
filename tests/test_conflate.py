@@ -9,8 +9,9 @@ import socket
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
 
-from shapely.geometry import box
-from shapely.geometry import mapping
+import pytest
+from shapely import to_wkt
+from shapely.geometry import box, mapping
 
 from dbsn import conflate
 from dbsn.conflate import (
@@ -19,12 +20,12 @@ from dbsn.conflate import (
     compute_blocks,
     edited_sibling,
     ensure_edited_copy,
+    forced_matches,
     is_zero_delta,
     josm_available,
     josm_load_urls,
     josm_open_file_url,
     josm_target_provinces,
-    forced_matches,
     resolve_has_part,
     resolve_josm_host,
 )
@@ -37,7 +38,7 @@ from utils.writers import write_osm_items
 # has_part groups (a matched DBSN feature with contained OSM parts is ambiguity)
 # ---------------------------------------------------------------------------
 
-def _kept_shared_node_pair(tmp_path, monkeypatch, suffix):
+def _kept_shared_node_pair(tmp_path, monkeypatch, suffix, osm_tags=None, resolution=None):
     """Run conflation on one DBSN building whose OSM way shares a node with a road and was decided `keep_osm`.
 
     Returns the (tags, geom) features of the review file `suffix` names.
@@ -47,8 +48,8 @@ def _kept_shared_node_pair(tmp_path, monkeypatch, suffix):
     node_coords = {1: (12.0, 45.0), 2: (12.0001, 45.0), 3: (12.0001, 45.0001), 4: (12.0, 45.0001),
                    5: (12.0, 45.1)}
     monkeypatch.setattr(conflate, "_parse_osm", lambda *a, **k: (
-        [("w1", {"amenity": "parking"}, square, 1)],
-        {1: 1, 2: 1, 3: 1, 4: 2, 5: 1}, set(), way_nodes, {1: {"amenity": "parking"}, 9: {"highway": "service"}},
+        [("w1", osm_tags or {"amenity": "parking"}, square, 1)],
+        {1: 1, 2: 1, 3: 1, 4: 2, 5: 1}, {}, way_nodes, {1: {"amenity": "parking"}, 9: {"highway": "service"}},
         node_coords, {n: 1 for n in node_coords}, [],
     ))
     monkeypatch.setattr(conflate, "OSM_DIR", tmp_path)
@@ -56,8 +57,10 @@ def _kept_shared_node_pair(tmp_path, monkeypatch, suffix):
     monkeypatch.setattr(conflate, "_out", lambda code, date, suffix, *a: tmp_path / suffix)
     write_osm_items([(mapping(square), {"building": "residential", "ref:dbsn": "A"})],
                     tmp_path / "XX_0000-00-00_edifc.osm")  # the name the run looks for: code, date, layer slug
-    (tmp_path / "_resolutions.json").write_text(json.dumps({"w1": {"decision": "keep_osm"}}), encoding="utf-8")
-    conflate._run({"code": "XX", "date": "0000-00-00", "region": "Veneto"}, True, None, {}, conflate._load_specificity())
+    (tmp_path / "_resolutions.json").write_text(
+        json.dumps({"w1": resolution or {"decision": "keep_osm"}}), encoding="utf-8")
+    province = {"code": "XX", "date": "0000-00-00", "region": "Veneto"}
+    conflate._run(province, True, None, {}, conflate._load_specificity())
 
     return [(tags, geom) for _, tags, geom in conflate._parse_dbsn(tmp_path / suffix)]
 
@@ -70,6 +73,32 @@ def test_kept_osm_way_of_a_shared_node_pair_lets_the_dbsn_feature_be_new(tmp_pat
 
 def test_kept_osm_way_of_a_shared_node_pair_leaves_the_way_out_of_ambiguous(tmp_path, monkeypatch):
     assert _kept_shared_node_pair(tmp_path, monkeypatch, "_ambiguous.osm") == []
+
+
+@pytest.mark.parametrize("resolution", [
+    {"decision": "keep_osm"},  # a kept member of `_ambiguous`
+    {"decision": "keep_osm", "tags": {"amenity": "parking", "-building": ""}},  # with a tag change to apply
+    {"decision": "keep_osm", "dbsn_classid": "A"},  # a `_conflated` pair decided `keep`
+])
+def test_kept_osm_way_is_reviewed_in_osm_only_with_its_id(tmp_path, monkeypatch, resolution):
+    suffix = "_osm_only.osm"
+    _kept_shared_node_pair(tmp_path, monkeypatch, suffix, resolution=resolution)
+    reviewed = {tags.get("osm:id") for _, tags, _ in conflate._parse_dbsn(tmp_path / suffix)}
+
+    assert reviewed == {"w1"}
+
+
+@pytest.mark.parametrize("decision", ["keep_osm", "tag_update"])  # a decided way with an edit, and an edit alone
+def test_edited_osm_way_stays_in_osm_only_with_its_id(tmp_path, monkeypatch, decision):
+    drawn = box(12.00002, 45.0, 12.00012, 45.0001)  # the shape the user drew over the way in `_osm_only_edited.osm`
+    resolution = {"decision": decision, "geometry": to_wkt(drawn, rounding_precision=7)}
+    _kept_shared_node_pair(tmp_path, monkeypatch, "_osm_only.osm", resolution=resolution)
+
+    reviewed = conflate._parse_dbsn(tmp_path / "_osm_only.osm")
+    assert [tags.get("osm:id") for _, tags, _ in reviewed] == ["w1"]
+    assert [geom for _, _, geom in reviewed] == [drawn]
+    assert conflate._parse_dbsn(tmp_path / "_conflated.osm") == []
+    assert conflate._parse_dbsn(tmp_path / "_conflated.osm") == []
 
 
 def test_resolve_has_part_takes_a_dbsn_with_a_contained_osm_part_out_of_the_pairs():

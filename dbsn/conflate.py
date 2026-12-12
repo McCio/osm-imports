@@ -1357,12 +1357,25 @@ def _run(
                 conflated.append((final_tags, dbsn_geom_by_id[dbsn_cid]))
         elif decision == "keep_osm" and osm_id in osm_by_id:
             osm_tags, osm_geom, version = osm_by_id[osm_id]
-            if tag_overrides:
-                final_tags = _normalise_osm_tags(_apply_overrides(osm_tags, tag_overrides))
-                osc_way_tag_modifies.append((osm_id, version, final_tags))  # OSM geometry kept: source untouched
-                conflated.append((final_tags, osm_geom))
+            final_tags = _normalise_osm_tags(_apply_overrides(osm_tags, tag_overrides))
+            # the shape the user drew over the way in `_osm_only_edited.osm`, applied in place
+            edit_geom = from_wkt(res["geometry"]) if res.get("geometry") else None
+            geom_result = edit_geom is not None and osm_geometry_edit_osc(
+                osm_id, version, final_tags, edit_geom, osm_geom,
+                way_nodes, node_coords, node_versions, node_way_count, tagged_nodes, node_to_ways, way_tags,
+                next_node_id, node_decisions(res),
+            )
+            if geom_result:
+                nc, nm, nd, wm = geom_result
+                osc_node_creates.extend(nc)
+                osc_node_modifies.extend(nm)
+                osc_node_deletes.extend(nd)
+                osc_geom_modifies.append(wm)
+                osm_only.append(({**final_tags, "osm:id": osm_id}, edit_geom))
             else:
-                conflated.append((osm_tags, osm_geom))
+                if tag_overrides:  # OSM geometry kept: source untouched
+                    osc_way_tag_modifies.append((osm_id, version, final_tags))
+                osm_only.append(({**final_tags, "osm:id": osm_id}, osm_geom))
         elif decision == "delete" and osm_id in osm_by_id:
             _, _, version = osm_by_id[osm_id]
             osc_way_deletes.append((osm_id, version))
@@ -1388,7 +1401,11 @@ def _run(
                 osc_node_modifies.extend(nm)
                 osc_node_deletes.extend(nd)
                 osc_geom_modifies.append(wm)
-                conflated.append((final_tags, edit_geom))
+                edited = (final_tags, edit_geom)
+                if dbsn_cid:  # an edit of an OSM-only way belongs to its own review file
+                    conflated.append(edited)
+                else:
+                    osm_only.append(({**final_tags, "osm:id": osm_id}, edit_geom))
                 for nid, decision in decisions.items():
                     others = [f"w{w}" for w in node_to_ways.get(nid, []) if f"w{w}" != osm_id]
                     if decision.action == "carry" and others:

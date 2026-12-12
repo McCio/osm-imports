@@ -152,6 +152,8 @@ def _tag_overrides(before: dict[str, str], after: dict[str, str]) -> dict[str, s
 def _merge_entry(existing: dict, new: dict) -> dict:
     """`new` over `existing`; tag overrides merge, and a key's `-key` twin is dropped."""
     merged = {**existing, **new}
+    if existing.get("decision", "tag_update") != "tag_update" and new.get("decision") == "tag_update":
+        merged["decision"] = existing["decision"]  # an edit of a decided way keeps its decision (keep_osm, ...)
     if "tags" in existing and "tags" in new:
         tags = dict(existing["tags"])
         for k, v in new["tags"].items():
