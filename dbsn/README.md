@@ -227,6 +227,17 @@ An osmChange file cannot carry changeset tags, so `_changeset.txt` holds them to
 - `comment=`: computed from the counts (`Added 55 features, updated 15 features`; with resolutions: `Reviewed import: added 55 features, updated 15 features (3 skipped, 15 reshaped)`, counting skipped, reshaped, deleted and kept OSM);
 - `source=`: the DBSN `source` values of every created or geometry-modified feature, `;`-joined without duplicates; the bare `Regione` is named after the province's region (`Regione Veneto`). Keep it in the upload: the data licences require it.
 
+### Refining the surrounding area before upload
+
+The change file covers buildings, but the area around them may need work too: better tags or geometry on nearby roads, paths, landuse and other features, general mapping-quality fixes, and alignment with the new footprints. Do it on the same layer as the changeset, so one upload carries all of it:
+
+1. Finish the review and triage first: every change the script should own (a building decision, tag or shape) belongs in an `_edited` review copy or in `dbsn-triage`, not in this step.
+2. Open `_changes.osc` (`--josm-osc`), download the surrounding area in JOSM into a new data layer, and merge the `.osc` into it straight away: select both layers in the Layers panel, right-click → Merge, and choose the downloaded data layer as target. Merge first so you edit the final state: no merge conflict between your edits and the `.osc`, and no redoing what it already changed. Use a `.osc` from a fresh PBF (`--overwrite pbf` when the run warns): the merge keeps a newer downloaded version over the `.osc` one without a warning, and the `[upload ]` counts are the check that nothing was dropped.
+3. Refine the area on the merged layer. Every object you change becomes a modification in the changeset, so keep the scope deliberate.
+4. Paste `comment=` and `source=` from `_changeset.txt` into the upload dialog, then upload once from the merged layer. Do not upload the `.osc` layer separately, and do not merge the review layers into it.
+
+**From the merge onwards, the script no longer absorbs these edits.** Conflation reads only the `<file>_edited.osm` review copies and `_resolutions.json`; a plain data layer is invisible to it. A later run regenerates `_changes.osc` without the refinements, and merging a fresh `.osc` into the layer would lose or conflict with them. Treat the merged layer as final: review, merge, refine, upload. If an import decision is still needed, go back to the review layers before merging.
+
 ### What goes to `_ambiguous.osm`
 
 - **Near-miss pairs**: IoU below the match threshold but above `near_miss_iou` — geometrically close but not confident enough to auto-match.
