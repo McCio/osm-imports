@@ -96,13 +96,15 @@ areas:
   marghera: [edifc, attr_sp]
 ```
 
-A list replaces the less specific one, it is not merged. An unknown layer name is an error.
+A list replaces the less specific one, it is not merged. An unknown layer name is an error. A layer missing from a province archive is skipped with a warning, so `--layers all` gives the layers that province has.
 
 The layer set is part of the output names: `VE_2025-07-28_edifc.osm`, `VE_2025-07-28_marghera_edifc+attr_sp.osm`, and the conflation directories and files likewise. A run with every layer keeps the plain name (`VE_2025-07-28.osm`, the release name), so outputs of different layer sets never shadow each other. Output made before the layers existed holds every layer: to carry on with it, pass `--layers all`.
 
 ## Working on one area
 
 `--area LOCALITY` (a `loc_sg` locality, e.g. `Marghera`) limits convert and conflation to that locality. It also limits the cross-province work to the neighbours that can matter:
+
+- **A locality is its built-up area, not its comune.** `loc_sg` holds the populated place, so `--area Castelmagno` covers a few hundred metres around the village, not the comune of the same name. To work on a whole comune, clip to its OSM boundary with `--osm-area r/<relation id>` instead (find the id with a geocoder search of the comune name, e.g. Nominatim). Pass the id: a name is matched exactly against every boundary relation and named closed way in the province, and all matches are unioned.
 
 - `dbsn-download`, `dbsn-extract` and every task that extends buildings across the boundary only handle the neighbours whose bounding box lies within about 1 km of the area (`bbox` in `sources.json`, written by `dbsn-neighbours`). Extracting a neighbour needs its whole ZIP, so skipping the far ones saves the download and the memory.
 - A neighbour without a `bbox` is always included. Run `uv run dbsn-neighbours` once to fill it in.
@@ -176,6 +178,8 @@ uv run dbsn-conflate --province VE --area Marghera
 
 The PBF for the province is downloaded automatically if not already present. Output goes to `data/dbsn/conflate/{CODE}_{date}_{area}[_{layers}][_osm-{osm-area}]/`.
 
+To prepare a run for a place, only two things need checking: which locality `--area` names (see [Working on one area](#working-on-one-area)), and the layer choice in `dbsn/layers.yaml`. Everything else the command resolves when it runs: the province archives and PBF are downloaded when missing, the cross-province extension and the conversion are reused when their outputs exist, and outputs are rebuilt when an input is newer. There is no per-place configuration file to write.
+
 Useful flags:
 
 | Flag | Effect |
@@ -203,13 +207,30 @@ Useful flags:
 
 - **Near-miss pairs**: IoU below the match threshold but above `near_miss_iou` — geometrically close but not confident enough to auto-match.
 - **N:M pairs**: multiple DBSN features match multiple OSM features (complex overlap).
-- **Shared-node cases**: the matched OSM way shares nodes with adjacent ways — replacing its geometry would break connectivity.
+- **Shared-node pairs**: the DBSN feature and the OSM way match, but a node of the OSM way is tagged or shared with a highway, waterway, railway, natural, public transport or route way, so the shape is not replaced without review.
 
 Every OSM feature in `_ambiguous.osm` carries `osm:id=<original_osm_id>` (e.g. `osm:id=w138864508`) so decisions survive the file-level ID renumbering. Every DBSN feature carries `ref:dbsn=<classid>`.
 
-Shared-node cases also carry:
-- `note:conflate` — `osm_ref=<id>,shared_nodes:<count>` summary
-- `note:conflate:shared_node_ids` — comma-separated node IDs that are shared
+Shared-node pairs also carry:
+- `note:conflate:geometry` — `shared_nodes:<count>` summary
+- `note:conflate:shared_node_ids` — comma-separated node IDs that are shared; the OSM member also lists the ways that use them in the PBF layer
+
+#### Shared-node pairs
+
+A DBSN shape and the OSM way describe the same object, but the OSM way is connected to something else: its outline runs along a road, or one of its nodes carries a tag. Replacing the shape moves those nodes, so the pair waits for a decision instead of being updated.
+
+Decide it in `_ambiguous_edited.osm`. The two outcomes are:
+
+- **Keep the OSM way and import the DBSN footprint beside it**: set `note:conflate:decision=keep` on either member and leave both in the layer. The OSM way is untouched, and the DBSN feature is added as a new object with its own tags. Choose this when the OSM way is not a plain building outline, for example an `amenity=parking` area that uses the building's outline, or a way that belongs to a road or an address.
+- **Delete the OSM way**: delete its member, or set `note:conflate:decision=delete` on it. The way is deleted in OSM, and the DBSN feature is added as a new object with its own tags. When the way was the only user of a node that is not tagged, the node is deleted too.
+
+Before you decide, check what you are deleting. The DBSN feature is added with DBSN tags only, so any tag that exists only on the OSM way is lost with it unless you add it to the DBSN member: the tags of the kept member are not copied over.
+
+To keep such a tag, add it to the DBSN member in the same editing session, for example `amenity=parking`.
+
+Set the decision first. An edit of a pair that is still `undecided` is not applied, and the next run warns about it.
+
+Deleting the OSM member does **not** mean `match` for a shared-node pair, unlike for a near-miss or shape-match pair: it means the way is deleted.
 
 ### Reviewing `_ambiguous.osm` in JOSM
 
