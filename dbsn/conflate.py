@@ -833,6 +833,114 @@ def merge_close_nodes(
     return dropped, moved - dropped
 
 
+_OVERLAP_BIG_M2 = 1.0      # above this, only a vertex within _SNAP_SMALL_M of the other edge is joined
+_SNAP_BIG_M = 0.10        # small overlaps: a corner this close to the other wall belongs on it
+_SNAP_SMALL_M = 0.05      # big overlaps: only a corner this close (iD's close-node distance)
+_OVERLAP_REPORT_M2 = 0.01  # remaining overlap below this is rounding noise
+
+
+def _project_to_ring(pt, coords):
+    """(distance, segment index, t, point) of the nearest perpendicular foot inside a ring segment."""
+    best = None
+    for i, (a, b) in enumerate(zip(coords, [*coords[1:], coords[0]], strict=True)):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        if dx == dy == 0:
+            continue
+        t = ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / (dx * dx + dy * dy)
+        if not 0 < t < 1:
+            continue
+        proj = (a[0] + t * dx, a[1] + t * dy)
+        d = math.hypot(pt[0] - proj[0], pt[1] - proj[1])
+        if best is None or d < best[0]:
+            best = (d, i, t, proj)
+    return best
+
+
+def join_overlapping_rings(
+    entries: list[dict],  # {"refs": [node ids] (mutated), "key": str, "in_changeset": bool}
+    pos: dict[int, tuple[float, float]],  # node → (lon, lat), mutated when a vertex snaps
+    movable: set[int],  # nodes that may move: created, or existing untagged nodes used by one way only
+    *,
+    big_area_m2: float = _OVERLAP_BIG_M2,
+    snap_big_m: float = _SNAP_BIG_M,
+    snap_small_m: float = _SNAP_SMALL_M,
+) -> tuple[dict[int, tuple[float, float]], list[dict]]:
+    """Join overlapping buildings: a vertex on/near the other's edge becomes a shared node.
+
+    A pair must actually overlap. A vertex within `snap_big_m` joins when the overlap is at most
+    `big_area_m2`, within `snap_small_m` above it. Returns (moved, report): moved = {node: (lon, lat)};
+    report = one dict per pair still overlapping, with the intersection ring in lon/lat.
+    """
+    moved: dict[int, tuple[float, float]] = {}
+    report: list[dict] = []
+    if not pos or len(entries) < 2:
+        return moved, report
+    lat0 = sum(lat for _lon, lat in pos.values()) / len(pos)
+    mx, my = _M_PER_DEG * math.cos(math.radians(lat0)), _M_PER_DEG
+    xy = {n: (lon * mx, lat * my) for n, (lon, lat) in pos.items()}
+
+    def poly(refs):
+        coords = [xy[n] for n in refs if n in xy]
+        if len(coords) < 3:
+            return None
+        p = Polygon(coords)
+        return p if p.is_valid else p.buffer(0)
+
+    polys = [poly(e["refs"]) for e in entries]
+    valid = [i for i, p in enumerate(polys) if p is not None and not p.is_empty]
+    if len(valid) < 2:
+        return moved, report
+    valid_polys = [polys[i] for i in valid]
+    tree = STRtree(valid_polys)
+    for vi, vj in tree.query(valid_polys, predicate="intersects").T:
+        i, j = valid[vi], valid[vj]
+        if i >= j or not (entries[i]["in_changeset"] or entries[j]["in_changeset"]):
+            continue
+        area = polys[i].intersection(polys[j]).area
+        if area <= 0:
+            continue
+        threshold = snap_small_m if area > big_area_m2 else snap_big_m
+        joined = 0
+        for a, b in ((i, j), (j, i)):
+            other = entries[b]
+            other_xy = [xy[n] for n in other["refs"]]
+            for n in list(entries[a]["refs"]):
+                if n not in xy or n in other["refs"]:
+                    continue
+                hit = _project_to_ring(xy[n], other_xy)
+                if hit is None:
+                    continue
+                d, seg, t, point = hit
+                if d > threshold:
+                    continue
+                seg_len = math.dist(other_xy[seg], other_xy[(seg + 1) % len(other_xy)])
+                if min(t * seg_len, (1 - t) * seg_len) <= snap_small_m:
+                    continue  # shortcut: a corner this close needs a cross-ring merge, not an insert
+                if d > 1e-9:
+                    if n not in movable:
+                        continue
+                    xy[n] = point
+                    pos[n] = (point[0] / mx, point[1] / my)
+                    moved[n] = pos[n]
+                other["refs"].insert(seg + 1, n)
+                joined += 1
+        pa, pb = poly(entries[i]["refs"]), poly(entries[j]["refs"])
+        if pa is None or pb is None:
+            continue
+        inter = pa.intersection(pb)
+        if inter.area <= _OVERLAP_REPORT_M2:
+            continue
+        polygons = [inter] if inter.geom_type == "Polygon" else [
+            g for g in getattr(inter, "geoms", []) if g.geom_type == "Polygon"]
+        report.append({
+            "a": entries[i]["key"], "b": entries[j]["key"],
+            "area_m2": round(inter.area, 2), "joined": joined,
+            "geometry": {"type": "MultiPolygon", "coordinates": [
+                [[(x / mx, y / my) for x, y in p.exterior.coords]] for p in polygons]},
+        })
+    return moved, report
+
+
 def _osc_write(
     path: Path,
     way_creates: list[tuple[dict, Any]],         # (tags, geom) — new building features
@@ -844,22 +952,30 @@ def _osc_write(
     geom_way_modifies: list[tuple[str, int, list[int], dict]] = (),  # (osm_id, ver, nd_refs, tags)
     next_node_id: list[int] | None = None,        # counter for new building-create node IDs
     way_nodes: dict[int, list[int]] | None = None,  # way_id → refs, so tag-only way modifies keep their nodes
-    node_at: dict[tuple[float, float], int] | None = None,  # (lon, lat) → existing node a new way may use
-    node_coords: dict[int, tuple[float, float]] | None = None,  # existing nodes' places, for the too-near check
+    node_at: dict[tuple[float, float], int] | None = None,  # (lon, lat) → node there, shared with this run; mutated
+    node_coords: dict[int, tuple[float, float]] | None = None,  # existing nodes' places, for the checks below
     node_way_count: dict[int, int] | None = None,  # existing node → ways using it, ditto
     tagged_nodes: dict[int, dict] | None = None,  # existing nodes with tags, ditto
-) -> int:
-    """Write the osmChange; returns how many nodes `merge_close_nodes` removed."""
+    node_versions: dict[int, int] | None = None,  # existing node → version, for a node moved by the overlap fix
+    osm_rings: list[tuple[int, int, list[int], dict]] | None = None,  # untouched building ways: (id, ver, refs, tags)
+) -> tuple[int, list[dict], dict[str, dict]]:
+    """Write the osmChange.
+
+    Returns (nodes `merge_close_nodes` removed, remaining overlaps, final rings): `final["create"][i]`
+    for the i-th `way_creates` item and `final["geom"|"tag"|"osm"][osm_id]` for the way entries.
+    """
     if next_node_id is None:
         next_node_id = [-1]
     node_coords, node_way_count, tagged_nodes = node_coords or {}, node_way_count or {}, tagged_nodes or {}
+    node_modifies, way_tag_modifies = list(node_modifies), list(way_tag_modifies)
+    way_nodes = way_nodes or {}
     root = ET.Element("osmChange", attrib={"version": "0.6"})
 
     # --- nodes and rings of the new buildings; touching buildings share their corner nodes ---
     node_pos = {nid: (lon, lat) for nid, lon, lat in node_creates}  # created nodes (geometry updates first)
-    node_by_place: dict[tuple[float, float], int] = dict(node_at or {})
-    create_rings: list[tuple[dict, list[int]]] = []
-    for tags, geom in way_creates:
+    node_by_place: dict[tuple[float, float], int] = node_at if node_at is not None else {}
+    create_rings: list[tuple[dict, list[int], int]] = []  # (tags, ring, index in way_creates)
+    for index, (tags, geom) in enumerate(way_creates):
         ids: list[int] = []
         for lon, lat in _geom_to_exterior_coords(geom):
             place = (round(lon, 7), round(lat, 7))
@@ -869,22 +985,78 @@ def _osc_write(
                 node_pos[node_by_place[place]] = (lon, lat)
             ids.append(node_by_place[place])
         if ids:
-            create_rings.append((tags, ids))
+            create_rings.append((tags, ids, index))
 
-    # --- nodes too near for iD: merged before anything is written ---
+    # --- nodes and rings of the ways the changeset touches, plus the untouched buildings it may join ---
     modified = {n[0]: n for n in node_modifies}
     geom_rings = [list(refs) for _, _, refs, _ in geom_way_modifies]
-    rings = [*(ids for _, ids in create_rings), *geom_rings]
     in_changeset = Counter(n for ring in geom_rings for n in set(ring))
     mod_pos = {n: (lon, lat) for n, _v, lon, lat, _t in node_modifies}
-    pos = {n: p for ring in rings for n in ring
+    pos = {n: p for ring in [*(ids for _, ids, _ in create_rings), *geom_rings] for n in ring
            if (p := node_pos.get(n) or mod_pos.get(n) or node_coords.get(n))}
+    entries = [{"refs": ids, "key": f"new:{i}", "in_changeset": True, "kind": "create", "index": index}
+               for i, (_tags, ids, index) in enumerate(create_rings, start=1)]
+    entries += [{"refs": ids, "key": osm_id, "in_changeset": True, "kind": "geom"}
+                for (osm_id, _v, _old, _tags), ids in zip(geom_way_modifies, geom_rings, strict=True)]
+    tag_refs: dict[str, list[int]] = {}
+    for osm_id, _version, _tags in way_tag_modifies:
+        refs = _way_nd_refs(osm_id, way_nodes or {})
+        if refs is not None and len(refs) >= 3:
+            tag_refs[osm_id] = list(refs)
+            entries.append({"refs": tag_refs[osm_id], "key": osm_id, "in_changeset": True, "kind": "tag"})
+    osm_entries = []
+    for wid, version, refs, tags in osm_rings or []:
+        base = refs[:-1] if refs and refs[-1] == refs[0] else list(refs)
+        if len(base) < 3:
+            continue
+        entry = {"refs": list(base), "key": f"w{wid}", "in_changeset": False, "kind": "osm"}
+        osm_entries.append((entry, wid, version, list(base), tags))
+        entries.append(entry)
+    for entry in entries:  # the helper needs the places of the untouched ways' nodes too
+        for n in entry["refs"]:
+            if n not in pos and n in node_coords:
+                pos[n] = node_coords[n]
+
+    # --- nodes too near for iD: merged before anything is written ---
     # an existing node stays as it is when this changeset does not move it, it has tags, or a way outside
     # the reshaped ones uses it
     fixed = {n for n in pos if n > 0 and (n not in modified or modified[n][4] or n in tagged_nodes
                                           or node_way_count.get(n, 0) > in_changeset[n])}
-    dropped, moved = merge_close_nodes(rings, pos, fixed)
+    merge_rings = [*(ids for _, ids, _ in create_rings), *geom_rings]
+    dropped, moved = merge_close_nodes(merge_rings, pos, fixed)
     node_deletes = [*node_deletes, *((n, modified[n][1]) for n in sorted(dropped) if n in modified)]
+
+    # --- overlapping buildings: a vertex on/near the other's edge becomes a shared node ---
+    movable = {n for n in pos if n < 0 and n not in dropped}
+    movable |= {n for n in pos if n > 0 and n not in tagged_nodes and n not in modified
+                and n not in dropped and node_way_count.get(n, 0) == 1}
+    moved_nodes, overlaps = join_overlapping_rings(entries, pos, movable)
+    for osm_id, refs in tag_refs.items():
+        way_nodes[int(osm_id[1:])] = refs
+    for entry, wid, version, original, tags in osm_entries:
+        if entry["refs"] != original:  # an untouched way got a vertex: written as a tag-only modify
+            way_nodes[wid] = entry["refs"]
+            way_tag_modifies.append((f"w{wid}", version, tags))
+    for n, (lon, lat) in moved_nodes.items():
+        if n in node_pos:
+            node_pos[n] = (lon, lat)
+        elif n in modified:
+            i = next(i for i, m in enumerate(node_modifies) if m[0] == n)
+            node_modifies[i] = (n, node_modifies[i][1], lon, lat, node_modifies[i][4])
+        else:
+            node_modifies.append((n, (node_versions or {}).get(n, 1), lon, lat, {}))
+            modified[n] = node_modifies[-1]
+
+    # The rings as they are written, for the review files: they are the same geometry the .osc carries.
+    final: dict[str, dict] = {"create": {}, "geom": {}, "tag": {}, "osm": {}}
+    for entry in entries:
+        if not all(n in pos for n in entry["refs"]):
+            continue
+        coords = [pos[n] for n in entry["refs"]]
+        if entry["kind"] == "create":
+            final["create"][entry["index"]] = coords
+        else:
+            final[entry["kind"]][entry["key"]] = coords
 
     # --- create ---
     has_creates = create_rings or node_pos
@@ -897,7 +1069,7 @@ def _osc_write(
                     "id": str(nid), "lat": f"{lat:.7f}", "lon": f"{lon:.7f}",
                     "version": "1", "action": "create",
                 })
-        for way_id, (tags, nd_ids) in enumerate(create_rings, start=1):
+        for way_id, (tags, nd_ids, _index) in enumerate(create_rings, start=1):
             w = ET.SubElement(create_el, "way", attrib={"id": str(-way_id), "version": "1", "action": "create"})
             for ref in [*nd_ids, nd_ids[0]]:  # close ring
                 ET.SubElement(w, "nd", attrib={"ref": str(ref)})
@@ -961,7 +1133,7 @@ def _osc_write(
     with path.open("w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
         tree.write(f, encoding="unicode")
-    return len(dropped)
+    return len(dropped), overlaps, final
 
 
 def _geom_to_exterior_coords(geom) -> list[tuple[float, float]]:
@@ -972,6 +1144,28 @@ def _geom_to_exterior_coords(geom) -> list[tuple[float, float]]:
         largest = max(geom.geoms, key=lambda g: g.area)
         return list(largest.exterior.coords)[:-1]
     return []
+
+
+def _with_exterior(geom, coords: list[tuple[float, float]]):
+    """`geom` with the exterior of the part `_geom_to_exterior_coords` reads replaced by `coords`.
+
+    The other parts and the holes stay, so a review feature keeps the shape the changeset gives it.
+    """
+    if len(coords) < 3:
+        return geom
+    ring = list(coords)
+    if isinstance(geom, Polygon):
+        if list(geom.exterior.coords)[:-1] == ring:
+            return geom
+        return Polygon(ring, geom.interiors)
+    if isinstance(geom, MultiPolygon):
+        parts = list(geom.geoms)
+        largest = max(range(len(parts)), key=lambda i: parts[i].area)
+        if list(parts[largest].exterior.coords)[:-1] == ring:
+            return geom
+        parts[largest] = Polygon(ring, parts[largest].interiors)
+        return MultiPolygon(parts)
+    return geom
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1187,16 @@ def _conflate_dir(code: str, date: str, out_slug: str = "") -> Path:
 
 def _out(code: str, date: str, suffix: str, out_slug: str = "") -> Path:
     return _conflate_dir(code, date, out_slug) / f"{code}_{date}{out_slug}{suffix}"
+
+
+def _write_overlaps(path: Path, report: list[dict]) -> None:
+    """GeoJSON of the building pairs that still overlap after the join."""
+    path.write_text(json.dumps({
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature",
+                      "properties": {k: v for k, v in item.items() if k != "geometry"},
+                      "geometry": item["geometry"]} for item in report],
+    }, indent=1), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1193,6 +1397,9 @@ def _run(
     osc_node_deletes: list[tuple[int, int]] = []             # (node_id, ver)
     osc_geom_modifies: list[tuple[str, int, list[int], dict]] = []  # (osm_id, ver, nd_refs, tags)
     geometry_sources: list[str] = []  # DBSN `source` of every way whose geometry is modified in place
+    geom_targets: dict[str, Any] = {}  # osm_id → the geometry the geometry modify puts in place
+    extra_geom_osm: dict[int, str] = {}  # id(review geometry) → osm_id, where the review holds no osm:id
+    legacy_dbsn_osm: dict[str, str] = {}  # DBSN id → the legacy OSM way it replaced
     next_node_id = [-1]  # shared counter; geometry updates decrement first
     new_node_at: dict[tuple[float, float], int] = {}  # (lon, lat) → new node there, reused by every way
     node_place: dict[int, tuple[float, float]] = {}  # existing node → where this changeset moves it, once
@@ -1263,6 +1470,7 @@ def _run(
                     osc_node_deletes.extend(nd)
                     osc_geom_modifies.append(wm)
                     geometry_sources.append(dbsn_tags.get("source", ""))
+                    geom_targets[osm_id] = dbsn_geom
                 else:
                     osc_way_tag_modifies.append((osm_id, osm_version, _with_osm_source(merged, osm_tags)))
                 conflated.append(({**review_tags, "note:conflate:geometry": "updated"}, dbsn_geom))
@@ -1402,6 +1610,8 @@ def _run(
                     osc_node_deletes.extend(nd)
                     osc_geom_modifies.append(wm)
                     geometry_sources.append(final_tags.get("source", ""))
+                    geom_targets[osm_id] = dbsn_geom_l
+                    legacy_dbsn_osm[overlapping] = osm_id
                 else:
                     osc_way_deletes.append((osm_id, version))
                     osc_replace_creates.append((final_tags, dbsn_geom_l))
@@ -1465,6 +1675,7 @@ def _run(
                 osc_node_modifies.extend(nm)
                 osc_node_deletes.extend(nd)
                 osc_geom_modifies.append(wm)
+                geom_targets[osm_id] = edit_geom
                 osm_only.append(({**final_tags, "osm:id": osm_id}, edit_geom))
             else:
                 if tag_overrides:  # OSM geometry kept: source untouched
@@ -1495,8 +1706,10 @@ def _run(
                 osc_node_modifies.extend(nm)
                 osc_node_deletes.extend(nd)
                 osc_geom_modifies.append(wm)
+                geom_targets[osm_id] = edit_geom
                 edited = (final_tags, edit_geom)
                 if dbsn_cid:  # an edit of an OSM-only way belongs to its own review file
+                    extra_geom_osm[id(edit_geom)] = osm_id
                     conflated.append(edited)
                 else:
                     osm_only.append(({**final_tags, "osm:id": osm_id}, edit_geom))
@@ -1561,10 +1774,6 @@ def _run(
         )
         return write_osm_items(items, _out(code, date, suffix, out_slug), upload="never", identity_nodes=identity)
 
-    n_new = _write_review(new_features, "_new.osm")
-    n_osm_only = _write_review(osm_only, "_osm_only.osm", show_unsafe_nodes=True)
-    n_conflated = _write_review(conflated, "_conflated.osm")
-    n_ambiguous = _write_review(ambiguous, "_ambiguous.osm", show_unsafe_nodes=True)
     osc_all_creates = [*new_features, *osc_replace_creates]
     # A node the changeset moves to where a new building's corner is: the new way uses it, so touching
     # buildings are joined. Only when nothing but buildings use it, and only when it is moved here:
@@ -1572,14 +1781,65 @@ def _run(
     for node_id, _version, lon, lat, _tags in osc_node_modifies:
         if node_id not in tagged_nodes and all("building" in way_tags[way] for way in node_to_ways[node_id]):
             new_node_at.setdefault((round(lon, 7), round(lat, 7)), node_id)
-    n_merged = _osc_write(
+    changed_way_ids = {int(osm_id[1:]) for item in (*osc_way_tag_modifies, *osc_geom_modifies, *osc_way_deletes)
+                       if (osm_id := item[0]).startswith("w")}
+    osm_rings = [(int(fid[1:]), version, way_nodes[int(fid[1:])], tags)
+                 for fid, (tags, _geom, version) in osm_by_id.items()
+                 if fid.startswith("w") and int(fid[1:]) in way_nodes
+                 and int(fid[1:]) not in changed_way_ids
+                 and len(way_nodes[int(fid[1:])]) >= 4]
+    n_merged, overlaps, osc_geoms = _osc_write(
         _out(code, date, "_changes.osc", out_slug),
         osc_all_creates, osc_way_tag_modifies, osc_way_deletes,
         osc_node_creates, osc_node_modifies, osc_node_deletes,
         osc_geom_modifies, next_node_id, way_nodes, new_node_at, node_coords, node_way_count, tagged_nodes,
+        node_versions=node_versions, osm_rings=osm_rings,
     )
+
+    # The review layers are what JOSM opens: give them the geometry the changeset carries, so the
+    # overlapping-building join is visible there too.
+    create_final = osc_geoms["create"]
+    create_index = {id(geom): i for i, (_tags, geom) in enumerate(osc_all_creates)}
+    osm_geom_ids = {id(geom): fid for fid, (_tags, geom, _version) in osm_by_id.items()}
+    dbsn_osm = {did: oid for did, oid in result.matched}
+    dbsn_osm.update(legacy_dbsn_osm)
+    tag_targets = {oid: osm_by_id[oid][1] for oid, _v, _t in osc_way_tag_modifies if oid in osm_by_id}
+    osm_targets = {f"w{wid}": osm_by_id[f"w{wid}"][1] for wid, _v, _refs, _tags in osm_rings}
+
+    def _same_geom(a, b) -> bool:
+        return a is b or (a is not None and b is not None and a.equals(b))
+
+    def _review_geom(tags, geom):
+        index = create_index.get(id(geom))
+        if index in create_final:
+            return _with_exterior(geom, create_final[index])
+        osm_id = tags.get("osm:id") or extra_geom_osm.get(id(geom)) or osm_geom_ids.get(id(geom))
+        if osm_id is None:
+            osm_id = dbsn_osm.get(tags.get("ref:dbsn"))
+            if osm_id not in osc_geoms["geom"]:
+                osm_id = None
+        if osm_id is None:
+            return geom
+        for kind, targets in (("geom", geom_targets), ("tag", tag_targets), ("osm", osm_targets)):
+            if osm_id in osc_geoms[kind] and _same_geom(geom, targets.get(osm_id)):
+                return _with_exterior(geom, osc_geoms[kind][osm_id])
+        return geom
+
+    n_new = _write_review([(tags, _review_geom(tags, geom)) for tags, geom in new_features], "_new.osm")
+    n_osm_only = _write_review([(tags, _review_geom(tags, geom)) for tags, geom in osm_only],
+                               "_osm_only.osm", show_unsafe_nodes=True)
+    n_conflated = _write_review([(tags, _review_geom(tags, geom)) for tags, geom in conflated], "_conflated.osm")
+    n_ambiguous = _write_review([(tags, _review_geom(tags, geom)) for tags, geom in ambiguous],
+                                "_ambiguous.osm", show_unsafe_nodes=True)
     if n_merged:
         print(f"  [nodes  ] {code}: merged {n_merged} node(s) that were 5 cm or less from the next one in their way")
+    overlaps_path = _out(code, date, "_overlaps.geojson", out_slug)
+    if overlaps:
+        _write_overlaps(overlaps_path, overlaps)
+        print(f"  [overlap] {code}: {len(overlaps)} pair(s) still overlap, "
+              f"{sum(o['joined'] for o in overlaps)} vertex(s) joined")
+    elif overlaps_path.exists():
+        overlaps_path.unlink()
     _out(code, date, "_changeset.txt", out_slug).write_text(
         changeset_text(
             len(osc_all_creates), len(osc_way_tag_modifies) + len(osc_geom_modifies), len(osc_way_deletes),

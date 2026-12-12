@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import socket
 import xml.etree.ElementTree as ET
@@ -96,7 +97,14 @@ def test_edited_osm_way_stays_in_osm_only_with_its_id(tmp_path, monkeypatch, dec
 
     reviewed = conflate._parse_dbsn(tmp_path / "_osm_only.osm")
     assert [tags.get("osm:id") for _, tags, _ in reviewed] == ["w1"]
-    assert [geom for _, _, geom in reviewed] == [drawn]
+    # the drawn shape, with the vertices the changeset's overlap join adds on its edges
+    assert [geom.equals(drawn) for _, _, geom in reviewed] == [True]
+    # the review file and the .osc carry the same ring
+    osc = ET.parse(tmp_path / "_changes.osc").getroot()
+    places = {int(n.get("id")): (float(n.get("lon")), float(n.get("lat")))
+              for n in osc.iter("node") if n.get("lat")}
+    ring = [places[int(nd.get("ref"))] for nd in osc.find("modify/way").findall("nd")]
+    assert Polygon(ring).equals(reviewed[0][2])
     assert conflate._parse_dbsn(tmp_path / "_conflated.osm") == []
     assert conflate._parse_dbsn(tmp_path / "_conflated.osm") == []
 
@@ -862,12 +870,105 @@ def test_merge_close_nodes_never_leaves_fewer_than_three_nodes():
     assert ring == [1, 2, 3]
 
 
+def _ll(x_m, y_m, lon0=12.0, lat0=45.0):
+    """Local metric offset to lon/lat, for the overlap tests."""
+    return (lon0 + x_m / (conflate._M_PER_DEG * math.cos(math.radians(lat0))),
+            lat0 + y_m / conflate._M_PER_DEG)
+
+
+def _entry(refs, key, in_changeset=True):
+    return {"refs": list(refs), "key": key, "in_changeset": in_changeset}
+
+
+def test_overlap_snaps_a_new_corner_onto_the_other_wall_and_shares_the_node():
+    # building A has a corner 5 cm inside building B's wall; overlap is 0.3 m2, so the 10 cm rule applies
+    a = _entry([1, 2, 9, 3, 4], "new:1")
+    b = _entry([5, 6, 7, 8], "w7", in_changeset=False)
+    pos = dict(zip([1, 2, 9, 3, 4], [_ll(0, 0), _ll(10, 0), _ll(10, 5), _ll(10, 10), _ll(0, 10)], strict=True))
+    pos.update(dict(zip([5, 6, 7, 8], [_ll(9.95, 2), _ll(20, 2), _ll(20, 8), _ll(9.95, 8)], strict=True)))
+
+    moved, report = conflate.join_overlapping_rings([a, b], pos, movable={9})
+
+    assert moved[9] == pytest.approx(_ll(9.95, 5))
+    assert b["refs"] == [5, 6, 7, 8, 9]  # the corner is a vertex of the other building now
+    assert [(r["a"], r["b"], r["joined"]) for r in report] == [("new:1", "w7", 1)]
+
+
+def test_overlap_big_area_only_snaps_within_five_centimetres():
+    # 12 m2 overlap: a corner 3 cm off the wall joins, one 8 cm off does not
+    a = _entry([1, 2, 9, 3, 4], "new:1")
+    b = _entry([5, 6, 7, 8], "w7", in_changeset=False)
+    pos = dict(zip([1, 2, 9, 3, 4], [_ll(0, 0), _ll(10, 0), _ll(8.03, 5), _ll(10, 10), _ll(0, 10)], strict=True))
+    pos.update(dict(zip([5, 6, 7, 8], [_ll(8, 2), _ll(20, 2), _ll(20, 8), _ll(8, 8)], strict=True)))
+
+    moved, report = conflate.join_overlapping_rings([a, b], pos, movable={9})
+
+    assert moved[9] == pytest.approx(_ll(8, 5))
+    assert 9 in b["refs"]
+    assert [(r["a"], r["b"], r["joined"]) for r in report] == [("new:1", "w7", 1)]
+
+    pos[9] = _ll(8.08, 5)
+    a["refs"] = [1, 2, 9, 3, 4]
+    b["refs"] = [5, 6, 7, 8]
+    moved, report = conflate.join_overlapping_rings([a, b], pos, movable={9})
+
+    assert moved == {}
+    assert b["refs"] == [5, 6, 7, 8]
+    assert [(r["a"], r["b"], r["joined"]) for r in report] == [("new:1", "w7", 0)]
+
+
+def test_overlap_exact_node_on_the_line_is_shared_even_when_it_may_not_move():
+    # B's corner lies exactly on A's wall. B's node is shared with a road, so it may not move;
+    # an exact on-line vertex is inserted without moving. The rest of B still overlaps, so it is reported.
+    a = _entry([1, 2, 3, 4], "new:1")
+    b = _entry([5, 6, 7, 8, 9], "w7", in_changeset=False)
+    pos = dict(zip([1, 2, 3, 4], [_ll(0, 0), _ll(10, 0), _ll(10, 10), _ll(0, 10)], strict=True))
+    pos.update(dict(zip([5, 6, 7, 8, 9], [_ll(9.99, 2), _ll(20, 2), _ll(20, 8), _ll(9.99, 8), _ll(10, 5)],
+                        strict=True)))
+
+    moved, report = conflate.join_overlapping_rings([a, b], pos, movable=set())
+
+    assert moved == {}
+    assert 9 in a["refs"]
+    assert pos[9] == _ll(10, 5)
+    assert [(r["a"], r["b"], r["joined"]) for r in report] == [("new:1", "w7", 1)]
+
+
+def test_osc_write_adds_the_shared_vertex_to_an_untouched_osm_building(tmp_path):
+    # new building A overlaps OSM way 7 by 0.3 m2; A's corner 5 cm inside the wall is shared,
+    # so way 7 is modified in place (tags and source kept) and A's node created at the wall.
+    osc = tmp_path / "x.osc"
+    shape = Polygon([_ll(0, 0), _ll(10, 0), _ll(10, 5), _ll(10, 10), _ll(0, 10)])
+    osm_refs = [5, 6, 7, 8, 5]  # closed, as the PBF stores it
+    pos = dict(zip([5, 6, 7, 8], [_ll(9.95, 2), _ll(20, 2), _ll(20, 8), _ll(9.95, 8)], strict=True))
+
+    _n_merged, overlaps, _final = conflate._osc_write(
+        osc, [({"building": "yes"}, shape)], [], [],
+        way_nodes={7: osm_refs}, node_coords=pos, node_way_count={n: 1 for n in pos},
+        tagged_nodes={}, osm_rings=[(7, 4, osm_refs, {"building": "yes", "source": "survey"})],
+    )
+
+    root = ET.parse(osc).getroot()
+    modified_way = root.find("modify/way")
+    assert modified_way is not None and modified_way.get("id") == "7"
+    assert [t.get("v") for t in modified_way.findall("tag") if t.get("k") == "source"] == ["survey"]
+    nd_refs = [nd.get("ref") for nd in modified_way.findall("nd")]
+    assert len(nd_refs) == 6 and nd_refs[0] == nd_refs[-1]  # five vertices, closed
+    created = {n.get("id"): (float(n.get("lon")), float(n.get("lat"))) for n in root.findall("create/node")}
+    shared = set(nd_refs) & set(created)
+    assert len(shared) == 1
+    assert created[shared.pop()] == pytest.approx(_ll(9.95, 5))
+    assert [(o["a"], o["b"], o["joined"]) for o in overlaps] == [("new:1", "w7", 3)]
+    assert _final["create"][0][2] == pytest.approx(_ll(9.95, 5))  # the corner snapped onto the wall
+    assert _final["osm"]["w7"][-1] == pytest.approx(_ll(9.95, 5))  # and the other building has it as a vertex
+
+
 def test_osc_creates_one_node_for_two_corners_of_a_new_building_that_are_too_near(tmp_path):
     osc = tmp_path / "x.osc"
     shape = Polygon([(12.0, 45.0), (12.0 + _FAR, 45.0), (12.0 + _FAR, 45.0 + _FAR),
                      (12.0 + _FAR, 45.0 + _FAR + _NEAR), (12.0, 45.0 + _FAR)])
 
-    merged = conflate._osc_write(osc, [({"building": "yes"}, shape)], [], [])
+    merged, _overlaps, _final = conflate._osc_write(osc, [({"building": "yes"}, shape)], [], [])
 
     root = ET.parse(osc).getroot()
     refs = [nd.get("ref") for nd in root.find("create/way").findall("nd")]
