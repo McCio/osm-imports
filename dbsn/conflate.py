@@ -187,12 +187,14 @@ def josm_available(host: str, timeout: float = 1.0) -> bool:
     return True
 
 
-def resolve_josm_host(josm: str | None, no_josm: bool) -> str | None:
-    """Host to open layers in, or None. Explicit --josm wins; otherwise probe the default."""
+def resolve_josm_host(josm: str | None, no_josm: bool, osc: str | None = None) -> str | None:
+    """Host to open layers in, or None. Explicit --josm/--josm-osc win; otherwise probe the default."""
     if no_josm:
         return None
     if josm:
         return josm
+    if osc:
+        return osc
     return JOSM_DEFAULT_HOST if josm_available(JOSM_DEFAULT_HOST) else None
 
 
@@ -1189,6 +1191,25 @@ def _out(code: str, date: str, suffix: str, out_slug: str = "") -> Path:
     return _conflate_dir(code, date, out_slug) / f"{code}_{date}{out_slug}{suffix}"
 
 
+def print_conflate_outputs(
+    provinces: list, area: str | None, osm_area: str | None, layer_names: list[str] | None = None,
+) -> None:
+    """Print the output folder and the changeset suggestion of every selected province
+    that has conflate outputs, cached runs included."""
+    for p in provinces:
+        code, date = p["code"], p["date"]
+        _, out_slug = _slugs(area, osm_area, layer_slug(resolve_layer_names(p, area, layer_names)))
+        if not _conflate_dir(code, date, out_slug).is_dir():
+            continue
+        print(f"  [out    ] {code}: {_conflate_dir(code, date, out_slug)}")
+        changeset = _out(code, date, "_changeset.txt", out_slug)
+        text = changeset.read_text(encoding="utf-8") if changeset.exists() else ""
+        if text.strip():
+            print(f"  [upload ] {code}: suggested tags when uploading "
+                  "(source= is required by the data licences):")
+            print(text.rstrip("\n"))
+
+
 def _write_overlaps(path: Path, report: list[dict]) -> None:
     """GeoJSON of the building pairs that still overlap after the join."""
     path.write_text(json.dumps({
@@ -1840,14 +1861,12 @@ def _run(
               f"{sum(o['joined'] for o in overlaps)} vertex(s) joined")
     elif overlaps_path.exists():
         overlaps_path.unlink()
-    _out(code, date, "_changeset.txt", out_slug).write_text(
-        changeset_text(
-            len(osc_all_creates), len(osc_way_tag_modifies) + len(osc_geom_modifies), len(osc_way_deletes),
-            [*(tags.get("source", "") for tags, _ in osc_all_creates), *geometry_sources],
-            resolutions, p.get("region", ""),
-        ),
-        encoding="utf-8",
+    changeset_txt = changeset_text(
+        len(osc_all_creates), len(osc_way_tag_modifies) + len(osc_geom_modifies), len(osc_way_deletes),
+        [*(tags.get("source", "") for tags, _ in osc_all_creates), *geometry_sources],
+        resolutions, p.get("region", ""),
     )
+    _out(code, date, "_changeset.txt", out_slug).write_text(changeset_txt, encoding="utf-8")
 
     n_geom = len(osc_geom_modifies)
     print(
@@ -1985,6 +2004,12 @@ def _extra_args(parser) -> None:
         "--no-josm", dest="no_josm", action="store_true",
         help="Never open layers in JOSM, even when it is running",
     )
+    parser.add_argument(
+        "--josm-osc", nargs="?", const=JOSM_DEFAULT_HOST, metavar="HOST:PORT",
+        help="Open only the _changes.osc changeset in JOSM, no review layers or PBF "
+             "(for after the review); optional HOST:PORT (default: localhost:8111). "
+             "Combine with --josm to open the changeset after the review layers",
+    )
 
 
 def main() -> None:
@@ -2011,11 +2036,15 @@ def main() -> None:
         for prov in args.provinces
     ]
     results = run_dag(tasks, args.max_weight, overwrite_steps)
+    print_conflate_outputs(args.provinces, args.area, args.osm_area, selected_names)
 
-    host = resolve_josm_host(args.josm, args.no_josm)
+    host = resolve_josm_host(args.josm, args.no_josm, args.josm_osc)
     if host:
-        targets = josm_target_provinces(args.provinces, results, explicit=bool(args.josm))
-        _josm_open(targets, args.area, args.osm_area, host, selected_names)
+        targets = josm_target_provinces(
+            args.provinces, results, explicit=bool(args.josm or args.josm_osc))
+        _josm_open(targets, args.area, args.osm_area, host, selected_names,
+                   include_review=bool(args.josm) or not args.josm_osc,
+                   include_osc=bool(args.josm_osc))
 
 
 def _has_data(path: Path) -> bool:
@@ -2025,13 +2054,14 @@ def _has_data(path: Path) -> bool:
 
 def _josm_open(
     provinces: list, area: str | None, osm_area: str | None, host: str, layer_names: list[str] | None = None,
+    include_review: bool = True, include_osc: bool = False,
 ) -> None:
-    """Open conflate review files + PBF as JOSM layers via remote control."""
+    """Open conflate review files + PBF, and/or the changeset, as JOSM layers via remote control."""
     pbf_slug = _pbf_normalize(area) if area else ""
     for p in provinces:
         code, date = p["code"], p["date"]
         _, out_slug = _slugs(area, osm_area, layer_slug(resolve_layer_names(p, area, layer_names)))
-        pbf = find_pbf(code, pbf_slug)
+        pbf = find_pbf(code, pbf_slug) if include_review else None
         layers = []  # (name, path, url) in open order
         if pbf is not None:
             # /import cannot read PBF binary — convert to .osm XML (cached next to it)
@@ -2049,17 +2079,24 @@ def _josm_open(
                 # reference layer: not edited, so named /import rather than file-bound /open_file
                 layers.append((f"osm-estratti {code}", xml,
                                josm_load_urls([(f"osm-estratti {code}", xml)], host)[0]))
-        for suffix, label in (("_ambiguous.osm", "ambiguous"), ("_new.osm", "new"),
-                              ("_osm_only.osm", "osm-only"), ("_conflated.osm", "conflated")):
-            out = _out(code, date, suffix, out_slug)
-            if out.exists() and _has_data(out):  # JOSM errors on a layer with no data
-                # edit the sibling copy: Cmd+S saves next to the original, never over it
-                edited = edited_sibling(out)
-                if edited.exists() and edited.stat().st_mtime < out.stat().st_mtime:
-                    print(f"  [josm   ] {code}: {edited.name} is older than the regenerated "
-                          f"{out.name}; delete it for a fresh copy")
-                edited = ensure_edited_copy(out)
-                layers.append((f"{label} {code}", edited, josm_open_file_url(edited, host)))
+        if include_review:
+            for suffix, label in (("_ambiguous.osm", "ambiguous"), ("_new.osm", "new"),
+                                  ("_osm_only.osm", "osm-only"), ("_conflated.osm", "conflated")):
+                out = _out(code, date, suffix, out_slug)
+                if out.exists() and _has_data(out):  # JOSM errors on a layer with no data
+                    # edit the sibling copy: Cmd+S saves next to the original, never over it
+                    edited = edited_sibling(out)
+                    if edited.exists() and edited.stat().st_mtime < out.stat().st_mtime:
+                        print(f"  [josm   ] {code}: {edited.name} is older than the regenerated "
+                              f"{out.name}; delete it for a fresh copy")
+                    edited = ensure_edited_copy(out)
+                    layers.append((f"{label} {code}", edited, josm_open_file_url(edited, host)))
+        if include_osc:
+            # the changeset itself: the one layer that also shows changes to OSM ways
+            # which belong to no review bucket (e.g. an untouched way given a vertex)
+            osc = _out(code, date, "_changes.osc", out_slug)
+            if osc.exists() and _has_data(osc):  # JOSM errors on an empty layer
+                layers.append((f"changeset {code}", osc, josm_open_file_url(osc, host)))
         if not layers:
             continue
         try:

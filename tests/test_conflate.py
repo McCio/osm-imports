@@ -553,6 +553,8 @@ def test_resolve_josm_host(monkeypatch):
     monkeypatch.setattr("dbsn.conflate.josm_available", lambda host, timeout=1.0: False)
     assert resolve_josm_host(None, no_josm=False) is None
     assert resolve_josm_host("other:9", no_josm=False) == "other:9"
+    assert resolve_josm_host(None, no_josm=False, osc="osc:9") == "osc:9"
+    assert resolve_josm_host(None, no_josm=True, osc="osc:9") is None
 
 
 def _staleness_setup(tmp_path, monkeypatch, pbf_mtime: int):
@@ -635,6 +637,58 @@ def test_josm_open_silent_when_edited_is_current(tmp_path, monkeypatch, capsys):
     _josm_setup(tmp_path, monkeypatch, edited_older=False)
     conflate._josm_open([{"code": "VE", "date": "d"}], None, None, "h:1")
     assert "older" not in capsys.readouterr().out
+
+
+def test_josm_open_includes_the_changeset_layer(tmp_path, monkeypatch):
+    edited, opened = _josm_setup(tmp_path, monkeypatch, edited_older=False)
+    osc = tmp_path / "VE_changes.osc"
+    osc.write_text("<osmChange><create><node id='-1' lat='45' lon='12'/></create></osmChange>")
+    conflate._josm_open([{"code": "VE", "date": "d"}], None, None, "h:1", include_osc=True)
+    assert opened == [josm_open_file_url(edited, "h:1"), josm_open_file_url(osc, "h:1")]
+
+
+def test_josm_open_skips_an_empty_changeset(tmp_path, monkeypatch):
+    edited, opened = _josm_setup(tmp_path, monkeypatch, edited_older=False)
+    (tmp_path / "VE_changes.osc").write_text("<osmChange version='0.6'/>")
+    conflate._josm_open([{"code": "VE", "date": "d"}], None, None, "h:1", include_osc=True)
+    assert opened == [josm_open_file_url(edited, "h:1")]
+
+
+def test_josm_open_review_leaves_the_changeset_to_its_flag(tmp_path, monkeypatch):
+    edited, opened = _josm_setup(tmp_path, monkeypatch, edited_older=False)
+    osc = tmp_path / "VE_changes.osc"
+    osc.write_text("<osmChange><create><node id='-1' lat='45' lon='12'/></create></osmChange>")
+    conflate._josm_open([{"code": "VE", "date": "d"}], None, None, "h:1")
+    assert opened == [josm_open_file_url(edited, "h:1")]
+
+
+def test_josm_open_osc_only_skips_review_layers(tmp_path, monkeypatch):
+    _edited, opened = _josm_setup(tmp_path, monkeypatch, edited_older=False)
+    osc = tmp_path / "VE_changes.osc"
+    osc.write_text("<osmChange><create><node id='-1' lat='45' lon='12'/></create></osmChange>")
+    conflate._josm_open([{"code": "VE", "date": "d"}], None, None, "h:1",
+                        include_review=False, include_osc=True)
+    assert opened == [josm_open_file_url(osc, "h:1")]
+
+
+def test_print_conflate_outputs_logs_folder_and_changeset(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(conflate, "CONFLATE_DIR", tmp_path)
+    monkeypatch.setattr(conflate, "_slugs", lambda *a: ("", ""))
+    out_dir = tmp_path / "VE_d"
+    out_dir.mkdir()
+    (out_dir / "VE_d_changeset.txt").write_text("comment=Added 1 feature\nsource=DBSN\n")
+    conflate.print_conflate_outputs([{"code": "VE", "date": "d"}], None, None, None)
+    out = capsys.readouterr().out
+    assert f"[out    ] VE: {out_dir}" in out
+    assert ("[upload ] VE: suggested tags when uploading (source= is required by the data licences):\n"
+            "comment=Added 1 feature\nsource=DBSN\n") in out
+
+
+def test_print_conflate_outputs_skips_missing_outputs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(conflate, "CONFLATE_DIR", tmp_path)
+    monkeypatch.setattr(conflate, "_slugs", lambda *a: ("", ""))
+    conflate.print_conflate_outputs([{"code": "VE", "date": "d"}], None, None, None)
+    assert capsys.readouterr().out == ""
 
 
 def test_match_greedy_best_iou_wins():

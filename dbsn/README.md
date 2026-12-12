@@ -176,7 +176,7 @@ The conflation step matches DBSN building footprints against existing OSM featur
 uv run dbsn-conflate --province VE --area Marghera
 ```
 
-The PBF for the province is downloaded automatically if not already present. Output goes to `data/dbsn/conflate/{CODE}_{date}_{area}[_{layers}][_osm-{osm-area}]/`.
+The PBF for the province is downloaded automatically if not already present. Output goes to `data/dbsn/conflate/{CODE}_{date}_{area}[_{layers}][_osm-{osm-area}]/`; the run ends with that folder (`[out]`, also when the conflation step is cached) and the `comment=`/`source=` lines to paste into the upload dialog (`[upload ]`).
 
 To prepare a run for a place, only two things need checking: which locality `--area` names (see [Working on one area](#working-on-one-area)), and the layer choice in `dbsn/layers.yaml`. Everything else the command resolves when it runs: the province archives and PBF are downloaded when missing, the cross-province extension and the conversion are reused when their outputs exist, and outputs are rebuilt when an input is newer. There is no per-place configuration file to write.
 
@@ -187,6 +187,7 @@ Useful flags:
 | `--layers a,b\|all` | DBSN layers to conflate, see [Layers](#layers). Default: `dbsn/layers.yaml`, else `edifc` only. |
 | `--osm-area NAME\|r/ID\|w/ID` | Further clip to an OSM-side area — an admin relation or named area (relation or closed way) read from the province PBF, by name (`Isola dei Petroli`) or id (`r/6628636`, `w/107637324`). Intersected with `--area` when both given; outputs get an `_osm-` slug so they never shadow unslugged runs. Match is exact + case-insensitive; needs the PBF already downloaded. Only the clipped part of the PBF is read in memory (cached next to the outputs as `*.clip.osm.pbf`, rebuilt when the PBF changes). |
 | `--josm [HOST:PORT]` | After conflation, open the PBF (reference layer) plus the `ambiguous`, `new`, `osm-only` and `conflated` review files in JOSM via remote control (default `localhost:8111`). Enable remote control in JOSM preferences first. Without `--josm` or `--no-josm`, this happens automatically when JOSM answers on the default host, only for provinces conflated in this run (an explicit `--josm` opens every selected province). Review files without data are not opened (JOSM rejects an empty layer). Each other review file opens as an editable copy `<file>_edited.osm` (a copy with saved edits is never overwritten; a copy nobody saved is replaced with a fresh one after each conflation run), bound to its file so Cmd+S saves in place; upload stays disabled (`upload="never"`). Each run adds fresh layers — close stale ones manually (JOSM has no delete-layer remote call). |
+| `--josm-osc [HOST:PORT]` | Open only the `_changes.osc` changeset in JOSM, with no review layers or PBF, for after the review: it also shows changes to OSM ways that belong to no review bucket (an untouched way given a vertex by the overlap join). Combine with `--josm` to open it after the review layers. |
 | `--no-josm` | Never open layers in JOSM, even when it is running. |
 | `--overwrite conflate` / `--overwrite pbf` | Re-run match logic on cached PBF / re-download the PBF |
 | `--review-identical` | Keep zero-delta matches (IoU≥`identical_iou`, no tag changes) in `_conflated.osm` |
@@ -196,15 +197,35 @@ Useful flags:
 
 | File | Contents |
 |---|---|
-| `_changes.osc` | OSC change file: `create` for new buildings, `modify` for tag and geometry updates. Deletes are only emitted when a triage decision explicitly requests one (see below). A way's `source` tag is kept only where the OSM geometry is kept; geometry that comes from DBSN (created, replaced or hand edited) carries none, the changeset does. Touching buildings share their corner nodes. A way that is reshaped keeps a shared corner node when it is the first of its ways to be moved; a later way that wants that node at another corner gets a new node there. A node the reshaped way no longer uses is deleted when no other way uses it and it has no tags; a node that another way still uses stays in OSM. Two consecutive nodes of a way that are 5 cm or less apart (the limit at which the iD editor reports "two nodes are too close together" for a building) become one: the node that other ways use, or that has tags, is kept; when neither is, the two merge at the midpoint. When both are used elsewhere they stay, and iD may still report them. |
-| `_changeset.txt` | Changeset tags to paste into the upload dialog (an osmChange file cannot carry them): `comment=` computed from the counts (`Added 55 features, updated 15 features`; with resolutions: `Reviewed import: added 55 features, updated 15 features (3 skipped, 15 reshaped)`, counting skipped, reshaped, deleted and kept OSM) and `source=`, the DBSN `source` values of every created or geometry-modified feature, `;`-joined without duplicates, the bare `Regione` named after the province's region (`Regione Veneto`). |
-| `_overlaps.geojson` | Building pairs in the change file that still overlap after the automatic join, with the overlap area in m² and how many vertices were joined. |
-| `_new.osm` | DBSN features with no OSM match — will be created on upload |
-| `_ambiguous.osm` | Feature pairs that need human review (see below) |
-| `_osm_only.osm` | OSM features left as they are: no DBSN match, or kept by a decision (not in the change file unless you edit them, see below) |
-| `_resolutions.json` | Append-only decision log written by `dbsn-triage` |
+| `_changes.osc` | Upload-ready osmChange: creates, tag and geometry modifies, explicit deletes. See [The changeset file](#the-changeset-file). |
+| `_changeset.txt` | Changeset tags to paste into the upload dialog: `comment=` and `source=`. See [Changeset tags](#changeset-tags). |
+| `_overlaps.geojson` | Building pairs that still overlap after the automatic join, with overlap area and joined vertices. See [The changeset file](#the-changeset-file). |
+| `_new.osm` | DBSN features with no OSM match — created on upload. See [Reviewing `_new.osm` in JOSM](#reviewing-_newosm-in-josm). |
+| `_ambiguous.osm` | Feature pairs that need human review. See [What goes to `_ambiguous.osm`](#what-goes-to-_ambiguousosm). |
+| `_osm_only.osm` | OSM features left as they are: no DBSN match, or kept by a decision (not in the change file unless you edit them). See [Reviewing `_osm_only.osm`](#reviewing-_osm_onlyosm). |
+| `_resolutions.json` | Append-only decision log written by `dbsn-triage`. See [Re-running after triage](#re-running-after-triage). |
 
-Overlapping buildings are joined where a corner lies on or within 10 cm of the other building's wall (within 5 cm when the overlap is over 1 m²): the corner is moved onto the wall and added as a vertex of the other building, so the two share it. A corner already on the wall is shared without moving anything. An existing OSM node is moved only when it has no tags and belongs to that building alone. What still overlaps after the join is listed in `_overlaps.geojson` and is not changed further. The review `.osm` files show the same final geometry as the change file, so the join is visible in the JOSM layers.
+#### The changeset file
+
+`_changes.osc` contains:
+
+- `create` for new buildings, `modify` for tag and geometry updates;
+- `delete` only when a triage decision explicitly requests one (see below).
+
+Geometry and node rules:
+
+- A way's `source` tag is kept only where the OSM geometry is kept; geometry that comes from DBSN (created, replaced or hand edited) carries none, the changeset does.
+- Touching buildings share their corner nodes. A way that is reshaped keeps a shared corner node when it is the first of its ways to be moved; a later way that wants that node at another corner gets a new node there.
+- A node the reshaped way no longer uses is deleted when no other way uses it and it has no tags; a node that another way still uses stays in OSM.
+- Two consecutive nodes of a way that are 5 cm or less apart (the limit at which the iD editor reports "two nodes are too close together" for a building) become one: the node that other ways use, or that has tags, is kept; when neither is, the two merge at the midpoint. When both are used elsewhere they stay, and iD may still report them.
+- Overlapping buildings are joined where a corner lies on or within 10 cm of the other building's wall (within 5 cm when the overlap is over 1 m²): the corner is moved onto the wall and added as a vertex of the other building, so the two share it. A corner already on the wall is shared without moving anything. An existing OSM node is moved only when it has no tags and belongs to that building alone. What still overlaps after the join is listed in `_overlaps.geojson` and is not changed further. The review `.osm` files show the same final geometry as the change file, so the join is visible in the JOSM layers.
+
+#### Changeset tags
+
+An osmChange file cannot carry changeset tags, so `_changeset.txt` holds them to paste into the upload dialog:
+
+- `comment=`: computed from the counts (`Added 55 features, updated 15 features`; with resolutions: `Reviewed import: added 55 features, updated 15 features (3 skipped, 15 reshaped)`, counting skipped, reshaped, deleted and kept OSM);
+- `source=`: the DBSN `source` values of every created or geometry-modified feature, `;`-joined without duplicates; the bare `Regione` is named after the province's region (`Regione Veneto`). Keep it in the upload: the data licences require it.
 
 ### What goes to `_ambiguous.osm`
 

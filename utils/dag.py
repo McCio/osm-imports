@@ -220,5 +220,5 @@ def run_dag(
     results = pipeline.run(max_weight=max_weight, overwrite_steps=overwrite_steps)
     done = sum(1 for r in results.values() if r.status == "done")
     skipped = sum(1 for r in results.values() if r.status == "skipped")
-    print(f"\nDone: {done} executed, {skipped} cached/skipped")
+    print(f"\n  [dag    ] {done} executed, {skipped} cached/skipped")
     return results
